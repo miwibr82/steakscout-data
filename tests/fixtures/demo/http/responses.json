@@ -1,0 +1,17 @@
+{
+  "https://www.taylorslakeshotel.com.au/robots.txt": {
+    "status": 200,
+    "headers": {"content-type": "text/plain; charset=utf-8"},
+    "body": "User-agent: *\nAllow: /\n"
+  },
+  "https://www.taylorslakeshotel.com.au/": {
+    "status": 200,
+    "headers": {"content-type": "text/html; charset=utf-8"},
+    "body_file": "taylors-lakes-home.html"
+  },
+  "https://www.taylorslakeshotel.com.au/specials": {
+    "status": 200,
+    "headers": {"content-type": "text/html; charset=utf-8"},
+    "body_file": "specials.html"
+  }
+}

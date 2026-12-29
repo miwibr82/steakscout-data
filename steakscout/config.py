@@ -1,0 +1,124 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+DEFAULT_OVERTURE_RELEASE = "2026-12-16.0"
+USER_AGENT = (
+    "SteakScoutBot/1.0 "
+    "(+https://github.com/miwibr82/steakscout-data; weekly venue data)"
+)
+
+# Manifest order is [south, west, north, east] per SPEC §11.2.
+NATIONAL_BOUNDS = (-43.7, 112.9, -10.6, 153.6)
+TRIAL_BBOX = (-37.82, 144.75, -37.65, 144.99)
+
+# Approximate state/territory bounding boxes for discovery selectors.
+STATE_BBOXES: dict[str, tuple[float, float, float, float]] = {
+    "VIC": (-39.2, 140.95, -33.98, 150.0),
+    "NSW": (-37.5, 140.99, -28.15, 153.7),
+    "QLD": (-29.2, 138.0, -9.9, 153.6),
+    "SA": (-38.1, 129.0, -25.9, 141.0),
+    "WA": (-35.2, 112.9, -13.7, 129.0),
+    "TAS": (-43.7, 143.8, -39.2, 148.5),
+    "ACT": (-35.95, 148.75, -35.1, 149.4),
+    "NT": (-26.0, 129.0, -10.9, 138.0),
+}
+
+# Skeleton timezone lookup by state; venue-level timezone derivation lands with geo.
+STATE_TIMEZONES: dict[str, str] = {
+    "VIC": "Australia/Melbourne",
+    "NSW": "Australia/Sydney",
+    "QLD": "Australia/Brisbane",
+    "SA": "Australia/Adelaide",
+    "WA": "Australia/Perth",
+    "TAS": "Australia/Hobart",
+    "ACT": "Australia/Sydney",
+    "NT": "Australia/Darwin",
+}
+
+# Tier re-check cadence in days (skeleton subset; scheduling is refined in #7).
+TIER_INTERVAL_DAYS: dict[str, int] = {
+    "T3": 7,
+    "T4": 30,
+    "T5": 180,
+}
+
+
+@dataclass(frozen=True)
+class Bbox:
+    south: float
+    west: float
+    north: float
+    east: float
+
+    @classmethod
+    def from_csv(cls, value: str) -> "Bbox":
+        parts = [part.strip() for part in value.split(",")]
+        if len(parts) != 4:
+            raise ValueError("bbox must be south,west,north,east")
+        south, west, north, east = (float(part) for part in parts)
+        if south > north or west > east:
+            raise ValueError("bbox minimums must not exceed maximums")
+        return cls(south=south, west=west, north=north, east=east)
+
+    def contains(self, lat: float, lon: float) -> bool:
+        return self.south <= lat <= self.north and self.west <= lon <= self.east
+
+
+@dataclass(frozen=True)
+class Config:
+    root: Path = Path(".")
+    overture_release: str = DEFAULT_OVERTURE_RELEASE
+    national_bounds: Bbox = Bbox(*NATIONAL_BOUNDS)
+    trial_bbox: Bbox = Bbox(*TRIAL_BBOX)
+    user_agent: str = USER_AGENT
+    max_html_pages: int = 8
+
+    @classmethod
+    def for_workspace(cls, root: Path | str = ".") -> "Config":
+        return cls(root=Path(root))
+
+    @property
+    def fixtures_dir(self) -> Path:
+        return self.root / "fixtures"
+
+    @property
+    def overture_fixture(self) -> Path:
+        return self.fixtures_dir / "overture.jsonl"
+
+    @property
+    def http_fixture(self) -> Path:
+        return self.fixtures_dir / "http" / "responses.json"
+
+    @property
+    def state_dir(self) -> Path:
+        return self.root / "state"
+
+    @property
+    def venues_dir(self) -> Path:
+        return self.state_dir / "venues"
+
+    @property
+    def cache_dir(self) -> Path:
+        return self.root / ".cache"
+
+    @property
+    def http_cache_dir(self) -> Path:
+        return self.cache_dir / "http"
+
+    @property
+    def crawl_cache_dir(self) -> Path:
+        return self.cache_dir / "crawl"
+
+    @property
+    def plan_queue_path(self) -> Path:
+        return self.cache_dir / "plan.json"
+
+
+def resolve_as_of(value: date | None) -> date:
+    """Fix the pipeline clock to a reproducible UTC date."""
+    if value is not None:
+        return value
+    return datetime.now(timezone.utc).date()
