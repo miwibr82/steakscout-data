@@ -4,6 +4,21 @@ import re
 
 from .models import AppCategory
 
+_IRRELEVANT_CATEGORY_RE = re.compile(
+    r"(?<![a-z])("
+    r"sushi|dessert|ice[\s_-]?cream|coffee|juice|bak(?:ery|eries|er)|"
+    r"sandwich|pizza|burger|hamburger|fast[\s_-]?food|kebab|vegan"
+    r")"
+)
+
+_STEAK_NAME_SIGNAL_RE = re.compile(
+    r"(?<![a-z])("
+    r"steaks?|steakhouse|steak[\s-]?house|grills?|grilled|chargrill|"
+    r"char[\s-]?grill|chophouse|chop[\s-]?house|pub|tavern|hotel|bistro|"
+    r"brasserie|bbq|barbecue|smokehouse|ribs?|butcher|meat"
+    r")(?![a-z])"
+)
+
 
 def _path_tokens(category_path: object) -> list[str]:
     if category_path is None:
@@ -19,6 +34,20 @@ def _path_tokens(category_path: object) -> list[str]:
 
 def _contains(tokens: list[str], needle: str) -> bool:
     return any(needle in token for token in tokens)
+
+
+def _normalise_signal_text(*values: object) -> str:
+    parts: list[str] = []
+    for value in values:
+        if value is None:
+            continue
+        if isinstance(value, (list, tuple)):
+            parts.extend(str(item) for item in value if item is not None)
+        else:
+            parts.append(str(value))
+    text = " ".join(parts).lower()
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return " ".join(text.split())
 
 
 def map_category(
@@ -50,3 +79,20 @@ def map_category(
     if basic == "cafe":
         return AppCategory.CAFE
     return AppCategory.OTHER
+
+
+def is_irrelevant_category(
+    basic_category: str | None,
+    category_primary: str | None,
+    category_path: object,
+) -> bool:
+    """True for clearly non-steak categories excluded before crawling."""
+    tokens = _path_tokens(category_path)
+    text = _normalise_signal_text(basic_category, category_primary, *tokens)
+    return bool(_IRRELEVANT_CATEGORY_RE.search(text))
+
+
+def has_steak_name_signal(name: str) -> bool:
+    """Cheap name-level plausibility check for ambiguous categories (§5.4)."""
+    text = _normalise_signal_text(name)
+    return bool(_STEAK_NAME_SIGNAL_RE.search(text))

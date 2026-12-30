@@ -5,7 +5,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from .config import Bbox, Config, STATE_BBOXES, resolve_as_of
+from .config import Bbox, Config, resolve_as_of
 from .crawl import crawl
 from .derive import derive
 from .errors import SteakScoutError
@@ -61,7 +61,12 @@ def build_parser() -> argparse.ArgumentParser:
     selectors.add_argument("--state", help="State/territory code, e.g. VIC")
     selectors.add_argument("--metro", help="Metro preset, e.g. melbourne")
     discover_parser.add_argument("--release", default=None)
-    discover_parser.add_argument("--refresh-overture", action="store_true")
+    discover_parser.add_argument(
+        "--refresh-overture",
+        "--refresh",
+        dest="refresh_overture",
+        action="store_true",
+    )
     discover_parser.add_argument("--brands-report", action="store_true")
     discover_parser.add_argument("--explain-exclusions", action="store_true")
     _add_common(discover_parser)
@@ -105,35 +110,21 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _resolve_discover_bbox(config: Config, args: argparse.Namespace) -> Bbox:
-    if args.bbox:
-        return Bbox.from_csv(args.bbox)
-    if args.metro:
-        metro = args.metro.strip().lower()
-        if metro != "melbourne":
-            raise SteakScoutError(f"Unknown metro preset: {args.metro}")
-        return config.trial_bbox
-    if args.state:
-        state = args.state.strip().upper()
-        if state not in STATE_BBOXES:
-            raise SteakScoutError(f"Unknown state selector: {args.state}")
-        return Bbox(*STATE_BBOXES[state])
-    return config.trial_bbox
-
-
 def _cmd_discover(config: Config, args: argparse.Namespace) -> int:
     if args.brands_report or args.explain_exclusions:
         raise SteakScoutError(
             "Brand reports are not part of the walking skeleton (issue #4)"
         )
-    bbox = _resolve_discover_bbox(config, args)
     as_of = resolve_as_of(args.as_of)
     count = discover(
         config,
-        bbox=bbox,
+        bbox=args.bbox,
+        state=args.state,
+        metro=args.metro,
         release=args.release,
         refresh=args.refresh_overture,
         as_of=as_of,
+        offline=args.offline,
     )
     print(f"discover: {count} venue(s) discovered")
     return 0

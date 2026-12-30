@@ -70,6 +70,10 @@ def to_published_venue(venue: Venue) -> PublishedVenue:
         raise SteakScoutError(
             f"Venue {venue.id} is published without a last_checked_at timestamp"
         )
+    if venue.lat is None or venue.lon is None or not venue.website:
+        raise SteakScoutError(
+            f"Venue {venue.id} is published without coordinates or a website"
+        )
     return PublishedVenue(
         id=venue.id,
         name=venue.name,
