@@ -1,0 +1,94 @@
+from __future__ import annotations
+
+import json
+from datetime import date
+
+from .config import Config
+from .crawl import page_cache_path
+from .menu import extract_specials_from_html, special_identity_key
+from .models import CrawlResult, EvidenceStatus, Special, Venue
+from .state import read_venues, write_venues
+
+SOURCE_BASE_CONFIDENCE: dict[str, float] = {
+    "pdf": 0.82,
+    "browser": 0.78,
+    "static_html": 0.72,
+    "image_ocr": 0.55,
+}
+
+
+def _crawl_pages(config: Config, venue_id: str) -> list[tuple[dict, str]]:
+    index_path = config.crawl_cache_dir / f"{venue_id}.json"
+    if not index_path.exists():
+        return []
+    try:
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return []
+    pages: list[tuple[dict, str]] = []
+    for page in index.get("pages", []):
+        url = page.get("url")
+        if not isinstance(url, str):
+            continue
+        cache_file = page_cache_path(config, url)
+        if not cache_file.exists():
+            continue
+        try:
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            continue
+        body = cached.get("body")
+        if isinstance(body, str):
+            pages.append((page, body))
+    return pages
+
+
+def extract(
+    config: Config,
+    *,
+    as_of: date,
+    ruleset_version: str | None = None,
+) -> int:
+    del ruleset_version  # Extraction cache keying arrives with a later ticket.
+    venues = read_venues(config)
+    processed = 0
+    for venue in venues.values():
+        pages = _crawl_pages(config, venue.id)
+        if not pages:
+            continue
+        verified_at = venue.last_checked_at or as_of
+        specials: list[Special] = []
+        seen: set[tuple] = set()
+        for page, body in pages:
+            label = str(page.get("label") or "Specials")
+            for special in extract_specials_from_html(
+                body,
+                source_url=page["url"],
+                source_label=label,
+                source_kind="static_html",
+                verified_at=verified_at,
+            ):
+                key = special_identity_key(special)
+                if key in seen:
+                    continue
+                seen.add(key)
+                specials.append(special)
+
+        updates: dict = {}
+        if specials:
+            updates["specials"] = specials
+            updates["evidence_status"] = EvidenceStatus.STEAK_NIGHT
+            updates["offer_confidence"] = max(
+                SOURCE_BASE_CONFIDENCE.get(special.source_kind, 0.30)
+                for special in specials
+            )
+        elif venue.crawl_result == CrawlResult.COMPLETE:
+            updates["specials"] = []
+            updates["evidence_status"] = EvidenceStatus.NO_STEAK
+            updates["offer_confidence"] = None
+        venues[venue.id] = venue.model_copy(update=updates)
+        processed += 1
+
+    if processed:
+        write_venues(config, venues.values())
+    return processed

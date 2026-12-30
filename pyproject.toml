@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "steakscout"
+version = "0.1.0"
+description = "Steak Scout data pipeline"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.27",
+    "pydantic>=2.7",
+    "protego>=0.3",
+    "PyYAML>=6.0",
+    "selectolax>=0.3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["steakscout*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
