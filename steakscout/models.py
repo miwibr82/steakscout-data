@@ -62,6 +62,7 @@ class ExclusionReason(str, Enum):
     LOW_CONFIDENCE = "low_confidence"
     MISSING_COORDINATES = "missing_coordinates"
     OUTSIDE_AUSTRALIA = "outside_australia"
+    ADDRESS_UNRESOLVED = "address_unresolved"
     NO_WEBSITE = "no_website"
     IRRELEVANT_CATEGORY = "irrelevant_category"
     NAME_NO_SIGNAL = "name_no_signal"
@@ -179,8 +180,11 @@ class Venue(BaseModel):
     lon: float | None = None
     street: str | None = None
     suburb: str | None = None
+    locality_raw: str | None = None
+    suburb_source: str | None = None
     postcode: str | None = None
     state: str
+    timezone: str | None = None
     website: str | None = None
     phone: str | None = None
     evidence_status: EvidenceStatus = EvidenceStatus.UNKNOWN

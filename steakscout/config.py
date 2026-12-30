@@ -9,6 +9,7 @@ from pathlib import Path
 from .errors import SteakScoutError
 
 DEFAULT_OVERTURE_RELEASE = "2026-12-16.0"
+DEFAULT_ASGS_EDITION = "4"
 USER_AGENT = (
     "SteakScoutBot/1.0 "
     "(+https://github.com/miwibr82/steakscout-data; weekly venue data)"
@@ -28,18 +29,6 @@ STATE_BBOXES: dict[str, tuple[float, float, float, float]] = {
     "TAS": (-43.7, 143.8, -39.2, 148.5),
     "ACT": (-35.95, 148.75, -35.1, 149.4),
     "NT": (-26.0, 129.0, -10.9, 138.0),
-}
-
-# Skeleton timezone lookup by state; venue-level timezone derivation lands with geo.
-STATE_TIMEZONES: dict[str, str] = {
-    "VIC": "Australia/Melbourne",
-    "NSW": "Australia/Sydney",
-    "QLD": "Australia/Brisbane",
-    "SA": "Australia/Adelaide",
-    "WA": "Australia/Perth",
-    "TAS": "Australia/Hobart",
-    "ACT": "Australia/Sydney",
-    "NT": "Australia/Darwin",
 }
 
 # Tier re-check cadence in days (skeleton subset; scheduling is refined in #7).
@@ -169,6 +158,17 @@ class Config:
 
     def overture_extract_path(self, release: str, bbox: Bbox) -> Path:
         return self.overture_cache_dir / release / f"{bbox.hash}.jsonl"
+
+    @property
+    def geo_cache_dir(self) -> Path:
+        return self.cache_dir / "geo"
+
+    def geo_cache_path(self, edition: str = DEFAULT_ASGS_EDITION) -> Path:
+        return self.geo_cache_dir / f"asgs-ed{edition}-sal-poa.parquet"
+
+    @property
+    def geo_fixture_dir(self) -> Path:
+        return self.fixtures_dir / "geo"
 
     @property
     def http_cache_dir(self) -> Path:

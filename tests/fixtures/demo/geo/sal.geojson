@@ -1,0 +1,25 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "code": "SAL20001",
+        "name": "Taylors Lakes",
+        "state": "VIC"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [144.785, -37.72],
+            [144.815, -37.72],
+            [144.815, -37.685],
+            [144.785, -37.685],
+            [144.785, -37.72]
+          ]
+        ]
+      }
+    }
+  ]
+}
