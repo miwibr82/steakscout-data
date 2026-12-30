@@ -18,6 +18,14 @@ from .config import (
     validate_release,
 )
 from .errors import SteakScoutError
+from .geo import (
+    ADDRESS_REVERSE_GEOCODED,
+    POSSIBLE_MISGEOCODE,
+    AddressResolution,
+    GeoResolver,
+    load_geo_resolver,
+    timezone_for_coordinates,
+)
 from .identity import (
     generate_ulid,
     make_fingerprint,
@@ -374,6 +382,47 @@ def hard_exclusion_reason(
     )
 
 
+_GEO_QUALITY_FLAGS = {POSSIBLE_MISGEOCODE, ADDRESS_REVERSE_GEOCODED}
+
+
+def _address_fields(
+    row: OvertureRow, resolution: AddressResolution | None
+) -> dict[str, Any]:
+    usable_coordinates = _has_usable_coordinates(row)
+    lat = row.lat if usable_coordinates else None
+    lon = row.lon if usable_coordinates else None
+    timezone: str | None
+    if resolution is not None:
+        suburb = resolution.suburb
+        postcode = resolution.postcode
+        state = resolution.state
+        locality_raw = resolution.locality_raw
+        suburb_source = resolution.suburb_source
+        timezone = resolution.timezone
+    else:
+        suburb = row.locality
+        postcode = row.postcode
+        state = normalise_state_code(row.region)
+        locality_raw = None
+        suburb_source = "overture" if row.locality else None
+        timezone = (
+            timezone_for_coordinates(lat, lon)
+            if lat is not None and lon is not None
+            else None
+        )
+    return {
+        "lat": lat,
+        "lon": lon,
+        "street": row.address_freeform,
+        "suburb": suburb,
+        "locality_raw": locality_raw,
+        "suburb_source": suburb_source,
+        "postcode": postcode,
+        "state": state,
+        "timezone": timezone,
+    }
+
+
 def _common_updates(
     row: OvertureRow,
     *,
@@ -381,11 +430,8 @@ def _common_updates(
     category_raw: str | None,
     website: str | None,
     fingerprint: str,
-    state_code: str,
+    address: dict[str, Any],
 ) -> dict[str, Any]:
-    usable_coordinates = _has_usable_coordinates(row)
-    lat = row.lat if usable_coordinates else None
-    lon = row.lon if usable_coordinates else None
     return {
         "overture_id": row.overture_id,
         "fingerprint": fingerprint,
@@ -395,12 +441,7 @@ def _common_updates(
         "basic_category": row.basic_category,
         "category_path": category_path_tokens(row.category_path),
         "operating_status": row.operating_status,
-        "lat": lat,
-        "lon": lon,
-        "street": row.address_freeform,
-        "suburb": row.locality,
-        "postcode": row.postcode,
-        "state": state_code,
+        **address,
         "website": website,
         "phone": row.phones[0].strip() if row.phones else None,
         "venue_confidence": row.overture_confidence,
@@ -439,18 +480,26 @@ def _venue_from_row(
     website: str | None,
     brand_match: BrandMatch | None,
     brand_rules: BrandRules,
+    resolution: AddressResolution | None = None,
 ) -> Venue:
     category_raw = row.category_primary
-    state_code = normalise_state_code(row.region)
-    fingerprint = make_fingerprint(row.name, row.locality, row.postcode)
+    address = _address_fields(row, resolution)
+    fingerprint = make_fingerprint(
+        row.name, address["suburb"], address["postcode"]
+    )
     updates = _common_updates(
         row,
         category=category,
         category_raw=category_raw,
         website=website,
         fingerprint=fingerprint,
-        state_code=state_code,
+        address=address,
     )
+    quality_flags = set(existing.quality_flags if existing is not None else [])
+    if resolution is not None:
+        quality_flags -= _GEO_QUALITY_FLAGS
+        quality_flags.update(resolution.quality_flags)
+    updates["quality_flags"] = sorted(quality_flags)
     updates.update(_brand_provenance(brand_match, brand_rules))
 
     if existing is None:
@@ -567,6 +616,7 @@ def discover(
         offline=offline,
     )
     brand_rules = load_brand_rules(config)
+    geo_resolver: GeoResolver = load_geo_resolver(config)
     all_venues = read_venues(config)
     existing_by_overture = {
         venue.overture_id: venue for venue in all_venues.values()
@@ -587,6 +637,18 @@ def discover(
             national_bounds=config.national_bounds,
             brand_match=brand_match,
         )
+        resolution: AddressResolution | None = None
+        if reason is None:
+            assert row.lat is not None and row.lon is not None
+            resolution = geo_resolver.resolve_point(
+                row.lat,
+                row.lon,
+                locality=row.locality,
+                postcode=row.postcode,
+                region=row.region,
+            )
+            if not resolution.suburb:
+                reason = ExclusionReason.ADDRESS_UNRESOLVED
         existing = existing_by_overture.get(row.overture_id)
         venue = _venue_from_row(
             row,
@@ -597,6 +659,7 @@ def discover(
             website=website,
             brand_match=brand_match,
             brand_rules=brand_rules,
+            resolution=resolution,
         )
         all_venues[venue.id] = venue
         existing_by_overture[row.overture_id] = venue

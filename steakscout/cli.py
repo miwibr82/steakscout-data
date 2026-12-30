@@ -11,6 +11,7 @@ from .brands import (
     render_exclusion_explanation,
 )
 from .config import (
+    DEFAULT_ASGS_EDITION,
     Bbox,
     Config,
     resolve_as_of,
@@ -21,6 +22,7 @@ from .crawl import crawl
 from .derive import derive
 from .errors import SteakScoutError
 from .extract import extract
+from .geo import build_geo_cache
 from .models import ExclusionReason
 from .overture import discover, load_overture_extract
 from .plan import plan_venues
@@ -56,6 +58,32 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Fix the pipeline clock to YYYY-MM-DD",
     )
+
+
+def _add_geo_build_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--edition",
+        default=DEFAULT_ASGS_EDITION,
+        help=f"ASGS edition used in the cache key (default: {DEFAULT_ASGS_EDITION})",
+    )
+    parser.add_argument(
+        "--sal",
+        default=None,
+        help="Local ASGS SAL source (.zip, .shp or .geojson)",
+    )
+    parser.add_argument(
+        "--poa",
+        default=None,
+        help="Local ASGS POA source (.zip, .shp or .geojson)",
+    )
+    parser.add_argument("--sal-url", default=None, help="Override SAL download URL")
+    parser.add_argument("--poa-url", default=None, help="Override POA download URL")
+    parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Rebuild the trimmed cache even if it already exists",
+    )
+    _add_common(parser)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -119,6 +147,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     overture_bbox_parser.add_argument("--bbox", required=True)
     _add_common(overture_bbox_parser)
+
+    geo_parser = subparsers.add_parser(
+        "geo", help="Build and cache trimmed offline ASGS polygons"
+    )
+    geo_subparsers = geo_parser.add_subparsers(
+        dest="geo_action", required=True
+    )
+    geo_build_parser = geo_subparsers.add_parser(
+        "build", help="Trim ASGS SAL/POA polygons into the geo cache"
+    )
+    _add_geo_build_args(geo_build_parser)
 
     return parser
 
@@ -220,6 +259,21 @@ def _cmd_publish(config: Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_geo(config: Config, args: argparse.Namespace) -> int:
+    path = build_geo_cache(
+        config,
+        edition=args.edition,
+        sal_source=args.sal,
+        poa_source=args.poa,
+        sal_url=args.sal_url,
+        poa_url=args.poa_url,
+        refresh=args.refresh,
+        offline=args.offline,
+    )
+    print(f"geo build: cached ASGS edition {args.edition} polygons -> {path}")
+    return 0
+
+
 def _not_implemented(stage: str) -> int:
     raise SteakScoutError(f"Stage '{stage}' is not implemented yet")
 
@@ -247,6 +301,8 @@ def run(argv: list[str] | None = None) -> int:
             bbox = Bbox.from_csv(args.bbox)
             print(f"{bbox.south},{bbox.west},{bbox.north},{bbox.east}")
             return 0
+        if args.stage == "geo":
+            return _cmd_geo(config, args)
         return _not_implemented(args.stage)
     except SteakScoutError as exc:
         print(f"error: {exc}", file=sys.stderr)

@@ -6,8 +6,9 @@ import json
 from datetime import date, datetime, time, timezone
 from pathlib import Path
 
-from .config import Config, STATE_TIMEZONES
+from .config import Config
 from .errors import SteakScoutError
+from .geo import timezone_for_coordinates
 from .state import read_venues
 from .models import (
     EvidenceStatus,
@@ -84,7 +85,8 @@ def to_published_venue(venue: Venue) -> PublishedVenue:
         suburb=venue.suburb,
         postcode=venue.postcode,
         state=venue.state,
-        tz=STATE_TIMEZONES.get(venue.state, "UTC"),
+        tz=venue.timezone
+        or timezone_for_coordinates(venue.lat, venue.lon),
         website=venue.website,
         phone=venue.phone,
         booking_url=venue.booking_url,
