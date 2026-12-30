@@ -169,6 +169,7 @@ class Venue(BaseModel):
     id: str = Field(pattern=ULID_PATTERN)
     overture_id: str
     overture_id_history: list[str] = Field(default_factory=list)
+    merged_overture_ids: list[str] = Field(default_factory=list)
     fingerprint: str
     name: str
     category: AppCategory
@@ -186,7 +187,11 @@ class Venue(BaseModel):
     state: str
     timezone: str | None = None
     website: str | None = None
+    websites: list[str] = Field(default_factory=list)
+    socials: list[str] = Field(default_factory=list)
     phone: str | None = None
+    phones: list[str] = Field(default_factory=list)
+    missing_runs: int = 0
     evidence_status: EvidenceStatus = EvidenceStatus.UNKNOWN
     publication_state: PublicationState = PublicationState.DRAFT
     check_tier: str = "T1"

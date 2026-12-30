@@ -149,6 +149,10 @@ class Config:
         return self.state_dir / "venues"
 
     @property
+    def runs_dir(self) -> Path:
+        return self.state_dir / "runs"
+
+    @property
     def cache_dir(self) -> Path:
         return self.root / ".cache"
 
