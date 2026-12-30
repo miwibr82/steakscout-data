@@ -5,14 +5,27 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from .config import Bbox, Config, resolve_as_of
+from .brands import (
+    load_brand_rules,
+    render_brands_report,
+    render_exclusion_explanation,
+)
+from .config import (
+    Bbox,
+    Config,
+    resolve_as_of,
+    resolve_bbox_selector,
+    validate_release,
+)
 from .crawl import crawl
 from .derive import derive
 from .errors import SteakScoutError
 from .extract import extract
-from .overture import discover
+from .models import ExclusionReason
+from .overture import discover, load_overture_extract
 from .plan import plan_venues
 from .publish import publish
+from .state import read_venues
 
 
 def _normalise_argv(argv: list[str]) -> list[str]:
@@ -111,22 +124,43 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_discover(config: Config, args: argparse.Namespace) -> int:
-    if args.brands_report or args.explain_exclusions:
-        raise SteakScoutError(
-            "Brand reports are not part of the walking skeleton (issue #4)"
-        )
     as_of = resolve_as_of(args.as_of)
+    resolved_bbox = resolve_bbox_selector(
+        config, bbox=args.bbox, state=args.state, metro=args.metro
+    )
+    selected_release = validate_release(args.release or config.overture_release)
     count = discover(
         config,
-        bbox=args.bbox,
-        state=args.state,
-        metro=args.metro,
-        release=args.release,
+        bbox=resolved_bbox,
+        release=selected_release,
         refresh=args.refresh_overture,
         as_of=as_of,
         offline=args.offline,
     )
     print(f"discover: {count} venue(s) discovered")
+    if args.brands_report or args.explain_exclusions:
+        venues = read_venues(config)
+        if args.brands_report:
+            rules = load_brand_rules(config)
+            rows = load_overture_extract(
+                config,
+                bbox=resolved_bbox,
+                release=selected_release,
+                refresh=False,
+                offline=args.offline,
+            )
+            excluded_ids = {
+                venue.overture_id
+                for venue in venues.values()
+                if venue.exclusion_reason == ExclusionReason.BRAND_DENY
+            }
+            print(
+                render_brands_report(
+                    rules, rows, excluded_overture_ids=excluded_ids
+                )
+            )
+        if args.explain_exclusions:
+            print(render_exclusion_explanation(venues.values()))
     return 0
 
 

@@ -139,6 +139,15 @@ class Config:
         return self.fixtures_dir / "overture.jsonl"
 
     @property
+    def brands_config_path(self) -> Path:
+        # Mirror the repo layout (SPEC §18): a workspace's own
+        # steakscout/brands.yaml overrides the packaged curated copy.
+        local = self.root / "steakscout" / "brands.yaml"
+        if local.exists():
+            return local
+        return Path(__file__).with_name("brands.yaml")
+
+    @property
     def http_fixture(self) -> Path:
         return self.fixtures_dir / "http" / "responses.json"
 

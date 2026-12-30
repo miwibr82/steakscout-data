@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .brands import BrandMatch, BrandRules, load_brand_rules, match_brand
 from .config import (
     Bbox,
     Config,
@@ -29,6 +31,7 @@ from .models import (
 )
 from .state import read_venues, write_venues
 from .taxonomy import (
+    category_path_tokens,
     has_steak_name_signal,
     is_irrelevant_category,
     map_category,
@@ -283,42 +286,92 @@ def _has_usable_coordinates(row: OvertureRow) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class _HardExclusionInputs:
+    operating_status: str | None
+    overture_confidence: float | None
+    lat: float | None
+    lon: float | None
+    has_website: bool
+    brand_denied: bool
+    basic_category: str | None
+    category_primary: str | None
+    category_path: object
+    category: AppCategory
+    name: str
+
+
+def _classify_hard_exclusion(
+    inputs: _HardExclusionInputs, *, national_bounds: Bbox
+) -> ExclusionReason | None:
+    status = (inputs.operating_status or "").strip().lower()
+    if status == "permanently_closed":
+        return ExclusionReason.PERMANENTLY_CLOSED
+
+    if (
+        inputs.overture_confidence is None
+        or not math.isfinite(inputs.overture_confidence)
+        or inputs.overture_confidence < 0.6
+    ):
+        return ExclusionReason.LOW_CONFIDENCE
+
+    coordinates_usable = (
+        inputs.lat is not None
+        and inputs.lon is not None
+        and math.isfinite(inputs.lat)
+        and math.isfinite(inputs.lon)
+    )
+    if not coordinates_usable:
+        return ExclusionReason.MISSING_COORDINATES
+    assert inputs.lat is not None and inputs.lon is not None
+    if not national_bounds.contains(inputs.lat, inputs.lon):
+        return ExclusionReason.OUTSIDE_AUSTRALIA
+
+    if not inputs.has_website:
+        return ExclusionReason.NO_WEBSITE
+
+    # Deny applies regardless of category (SPEC §5.1.1): a mis-tagged chain is
+    # still denied, so this runs before category and name-plausibility checks.
+    if inputs.brand_denied:
+        return ExclusionReason.BRAND_DENY
+
+    if is_irrelevant_category(
+        inputs.basic_category, inputs.category_primary, inputs.category_path
+    ):
+        return ExclusionReason.IRRELEVANT_CATEGORY
+
+    if inputs.category in AMBIGUOUS_CATEGORIES and not has_steak_name_signal(
+        inputs.name
+    ):
+        return ExclusionReason.NAME_NO_SIGNAL
+
+    return None
+
+
 def hard_exclusion_reason(
     row: OvertureRow,
     *,
     category: AppCategory,
     national_bounds: Bbox,
+    brand_match: BrandMatch | None = None,
 ) -> ExclusionReason | None:
-    """Apply issue #3's discovery-stage hard exclusions in criteria order."""
-    status = (row.operating_status or "").strip().lower()
-    if status == "permanently_closed":
-        return ExclusionReason.PERMANENTLY_CLOSED
-
-    if (
-        row.overture_confidence is None
-        or not math.isfinite(row.overture_confidence)
-        or row.overture_confidence < 0.6
-    ):
-        return ExclusionReason.LOW_CONFIDENCE
-
-    if not _has_usable_coordinates(row):
-        return ExclusionReason.MISSING_COORDINATES
-    assert row.lat is not None and row.lon is not None
-    if not national_bounds.contains(row.lat, row.lon):
-        return ExclusionReason.OUTSIDE_AUSTRALIA
-
-    if _owned_website(row) is None:
-        return ExclusionReason.NO_WEBSITE
-
-    if is_irrelevant_category(
-        row.basic_category, row.category_primary, row.category_path
-    ):
-        return ExclusionReason.IRRELEVANT_CATEGORY
-
-    if category in AMBIGUOUS_CATEGORIES and not has_steak_name_signal(row.name):
-        return ExclusionReason.NAME_NO_SIGNAL
-
-    return None
+    """Apply discovery-stage hard exclusions in criteria order."""
+    return _classify_hard_exclusion(
+        _HardExclusionInputs(
+            operating_status=row.operating_status,
+            overture_confidence=row.overture_confidence,
+            lat=row.lat,
+            lon=row.lon,
+            has_website=_owned_website(row) is not None,
+            brand_denied=brand_match is not None and brand_match.denied,
+            basic_category=row.basic_category,
+            category_primary=row.category_primary,
+            category_path=row.category_path,
+            category=category,
+            name=row.name,
+        ),
+        national_bounds=national_bounds,
+    )
 
 
 def _common_updates(
@@ -339,6 +392,9 @@ def _common_updates(
         "name": row.name,
         "category": category,
         "category_raw": category_raw,
+        "basic_category": row.basic_category,
+        "category_path": category_path_tokens(row.category_path),
+        "operating_status": row.operating_status,
         "lat": lat,
         "lon": lon,
         "street": row.address_freeform,
@@ -348,6 +404,28 @@ def _common_updates(
         "website": website,
         "phone": row.phones[0].strip() if row.phones else None,
         "venue_confidence": row.overture_confidence,
+        "brand_name": row.brand_name,
+        "brand_wikidata": row.brand_wikidata,
+    }
+
+
+def _brand_provenance(
+    match: BrandMatch | None, rules: BrandRules
+) -> dict[str, Any]:
+    return {
+        "matched_brand": match.brand if match else None,
+        "matched_rule": match.matched_rule if match else None,
+        "brand_rules_version": rules.version,
+        "brand_rules_hash": rules.content_hash,
+    }
+
+
+def _excluded_updates(reason: ExclusionReason) -> dict[str, Any]:
+    return {
+        "publication_state": PublicationState.EXCLUDED,
+        "check_tier": "T0",
+        "next_check_at": None,
+        "exclusion_reason": reason,
     }
 
 
@@ -359,6 +437,8 @@ def _venue_from_row(
     exclusion_reason: ExclusionReason | None,
     category: AppCategory,
     website: str | None,
+    brand_match: BrandMatch | None,
+    brand_rules: BrandRules,
 ) -> Venue:
     category_raw = row.category_primary
     state_code = normalise_state_code(row.region)
@@ -371,36 +451,28 @@ def _venue_from_row(
         fingerprint=fingerprint,
         state_code=state_code,
     )
+    updates.update(_brand_provenance(brand_match, brand_rules))
 
     if existing is None:
         if exclusion_reason is not None:
-            publication_state = PublicationState.EXCLUDED
-            check_tier = "T0"
-            next_check_at = None
+            detail = _excluded_updates(exclusion_reason)
         else:
-            publication_state = PublicationState.DRAFT
-            check_tier = "T1"
-            next_check_at = as_of
+            detail = {
+                "publication_state": PublicationState.DRAFT,
+                "check_tier": "T1",
+                "next_check_at": as_of,
+                "exclusion_reason": None,
+            }
         return Venue(
             id=generate_ulid(as_of),
             overture_id_history=[row.overture_id],
             first_seen_at=as_of,
-            publication_state=publication_state,
-            check_tier=check_tier,
-            next_check_at=next_check_at,
-            exclusion_reason=exclusion_reason,
+            **detail,
             **updates,
         )
 
     if exclusion_reason is not None:
-        updates.update(
-            {
-                "publication_state": PublicationState.EXCLUDED,
-                "check_tier": "T0",
-                "next_check_at": None,
-                "exclusion_reason": exclusion_reason,
-            }
-        )
+        updates.update(_excluded_updates(exclusion_reason))
     else:
         updates["exclusion_reason"] = None
         if existing.publication_state in {
@@ -415,6 +487,60 @@ def _venue_from_row(
                 }
             )
     return existing.model_copy(update=updates)
+
+
+def _stored_hard_exclusion_reason(
+    venue: Venue,
+    *,
+    brand_match: BrandMatch | None,
+    national_bounds: Bbox,
+) -> ExclusionReason | None:
+    """Re-check the discovery hard filters from durable Venue fields."""
+    return _classify_hard_exclusion(
+        _HardExclusionInputs(
+            operating_status=venue.operating_status,
+            overture_confidence=venue.venue_confidence,
+            lat=venue.lat,
+            lon=venue.lon,
+            has_website=venue.website is not None,
+            brand_denied=brand_match is not None and brand_match.denied,
+            basic_category=venue.basic_category,
+            category_primary=venue.category_raw,
+            category_path=venue.category_path or [],
+            category=venue.category,
+            name=venue.name,
+        ),
+        national_bounds=national_bounds,
+    )
+
+
+def _reevaluate_brand_rules(
+    venue: Venue,
+    *,
+    rules: BrandRules,
+    national_bounds: Bbox,
+    as_of: date,
+) -> Venue:
+    match = match_brand(rules, name=venue.name, brand_name=venue.brand_name)
+    reason = _stored_hard_exclusion_reason(
+        venue, brand_match=match, national_bounds=national_bounds
+    )
+    updates = _brand_provenance(match, rules)
+
+    if reason is not None:
+        updates.update(_excluded_updates(reason))
+    elif venue.exclusion_reason == ExclusionReason.BRAND_DENY:
+        updates.update(
+            {
+                "publication_state": PublicationState.DRAFT,
+                "check_tier": "T1",
+                "next_check_at": as_of,
+                "exclusion_reason": None,
+            }
+        )
+    # Other exclusions that cannot be reconstructed from Venue state (for
+    # example duplicate) keep their existing state and only refresh provenance.
+    return venue.model_copy(update=updates)
 
 
 def discover(
@@ -440,6 +566,7 @@ def discover(
         refresh=refresh,
         offline=offline,
     )
+    brand_rules = load_brand_rules(config)
     all_venues = read_venues(config)
     existing_by_overture = {
         venue.overture_id: venue for venue in all_venues.values()
@@ -451,10 +578,14 @@ def discover(
             row.basic_category, row.category_primary, row.category_path
         )
         website = _owned_website(row)
+        brand_match = match_brand(
+            brand_rules, name=row.name, brand_name=row.brand_name
+        )
         reason = hard_exclusion_reason(
             row,
             category=category,
             national_bounds=config.national_bounds,
+            brand_match=brand_match,
         )
         existing = existing_by_overture.get(row.overture_id)
         venue = _venue_from_row(
@@ -464,11 +595,29 @@ def discover(
             exclusion_reason=reason,
             category=category,
             website=website,
+            brand_match=brand_match,
+            brand_rules=brand_rules,
         )
         all_venues[venue.id] = venue
         existing_by_overture[row.overture_id] = venue
         if reason is None:
             discovered += 1
+
+    # Re-evaluate every stale Venue when the curated config changes, even for
+    # Venues not present in this run's bbox extract. This covers both lifting
+    # exclusions and newly denied brands.
+    for venue_id, venue in list(all_venues.items()):
+        if (
+            venue.brand_rules_version == brand_rules.version
+            and venue.brand_rules_hash == brand_rules.content_hash
+        ):
+            continue
+        all_venues[venue_id] = _reevaluate_brand_rules(
+            venue,
+            rules=brand_rules,
+            national_bounds=config.national_bounds,
+            as_of=as_of,
+        )
 
     write_venues(config, all_venues.values())
     return discovered

@@ -1,0 +1,173 @@
+# Curated brand deny/allow rules (SPEC §5.1.1).
+#
+# Human-edited input: the pipeline never rewrites this file. Increment `version`
+# whenever you change rules so discover re-evaluates brand exclusions.
+#
+# Matching order: Overture brand name -> alias list -> venue-name token prefix.
+# The allow list wins over the deny list; deny applies regardless of category.
+version: 1
+
+# Group A — hard deny, regardless of category. Includes defunct/exited chains
+# because stale Overture records and old websites still exist.
+deny:
+  # Burgers / fast food
+  - brand: "McDonald's"
+    aliases: ["Maccas", "Macca's"]
+  - brand: "Hungry Jack's"
+    aliases: ["HJ's"]
+  - brand: "KFC"
+    aliases: ["Kentucky Fried Chicken"]
+  - brand: "Red Rooster"
+  - brand: "Oporto"
+  - brand: "Subway"
+  - brand: "Grill'd"
+  - brand: "Betty's Burgers"
+  - brand: "Milky Lane"
+  - brand: "Huxtaburger"
+  - brand: "Royal Stacks"
+  - brand: "8bit"
+  - brand: "Schnitz"
+  - brand: "Five Guys"
+  - brand: "Wendy's"
+  - brand: "Chargrill Charlie's"
+  - brand: "El Jannah"
+
+  # Pizza
+  - brand: "Domino's"
+    aliases: ["Domino's Pizza"]
+  - brand: "Pizza Hut"
+  - brand: "Crust"
+    aliases: ["Crust Gourmet Pizza"]
+
+  # Chicken
+  - brand: "Nando's"
+  - brand: "Chicken Treat"
+
+  # Mexican
+  - brand: "Guzman y Gomez"
+    aliases: ["GYG"]
+  - brand: "Zambrero"
+  - brand: "Mad Mex"
+  - brand: "Taco Bell"
+  - brand: "Taco Bill"
+  - brand: "Salsa's Fresh Mex"
+
+  # Asian
+  - brand: "Roll'd"
+  - brand: "Sushi Hub"
+  - brand: "Sushi Sushi"
+  - brand: "Sushi Train"
+  - brand: "Marugame Udon"
+  - brand: "PappaRich"
+  - brand: "Noodle Box"
+  - brand: "Wok in a Box"
+
+  # Bakery / café / coffee
+  - brand: "Bakers Delight"
+  - brand: "Ferguson Plarre"
+  - brand: "Banjo's Bakery"
+  - brand: "Muffin Break"
+  - brand: "Jamaica Blue"
+  - brand: "The Coffee Club"
+  - brand: "Zarraffa's"
+  - brand: "Gloria Jean's"
+  - brand: "Hudsons Coffee"
+  - brand: "Dome"  # steak sandwich only
+  - brand: "Starbucks"
+  - brand: "Cibo Espresso"
+
+  # Dessert / juice
+  - brand: "Boost Juice"
+  - brand: "Chatime"
+  - brand: "Gong Cha"
+  - brand: "Sharetea"
+  - brand: "Baskin-Robbins"
+  - brand: "Cold Rock"
+  - brand: "Gelatissimo"
+  - brand: "Donut King"
+  - brand: "Krispy Kreme"
+  - brand: "Wendy's Milk Bar"
+
+  # Salad
+  - brand: "Soul Origin"
+
+  # Convenience / petrol / supermarket
+  - brand: "7-Eleven"
+  - brand: "BP"
+  - brand: "Ampol"
+  - brand: "On the Run"
+    aliases: ["OTR"]
+  - brand: "Reddy Express"
+    aliases: ["Coles Express"]
+  - brand: "Costco"
+  - brand: "ALDI"
+  - brand: "Coles"
+  - brand: "Woolworths"
+  - brand: "IGA"
+
+  # Cinema
+  - brand: "Event Cinemas"
+  - brand: "Hoyts"
+
+  # Defunct / exited Australia
+  - brand: "Carl's Jr"
+  - brand: "Pizza Capers"
+  - brand: "Pizza Haven"
+  - brand: "Eagle Boys"
+  - brand: "Michel's Patisserie"
+  - brand: "Sumo Salad"
+  - brand: "Wagamama"
+
+# Group B — do not deny: these chains serve a steak meal.
+allow:
+  - brand: "Hog's Breath Cafe"
+  - brand: "Lone Star Rib House & Brews"
+  - brand: "Outback Steakhouse"
+  - brand: "Rashays"
+  - brand: "Ribs & Rumps"
+  - brand: "Sporting Globe"
+  - brand: "Ribs & Burgers"
+  - brand: "The Bavarian"
+  - brand: "Munich Brauhaus"
+  - brand: "La Porchetta"
+  - brand: "Sizzler"
+
+  # Pub/club networks that must never be denied by brand.
+  - brand: "ALH Hotels"
+    aliases: ["ALH Group", "Australian Leisure and Hospitality Group"]
+  - brand: "Australian Venue Co"
+    aliases: ["Australian Venue Company", "AVC"]
+  - brand: "Endeavour Group"
+  - brand: "Returned Services League"
+    aliases: ["RSL", "Returned & Services League", "RSL Clubs"]
+
+# Group C — per-venue hotel rule. Hotel-group restaurants vary by property, so
+# never deny the group by brand; evaluate each venue on its own menu evidence.
+per_venue_hotels:
+  - brand: "Accor"
+    aliases: ["Novotel", "ibis", "Pullman", "Mercure", "Sofitel"]
+  - brand: "IHG"
+    aliases: ["InterContinental Hotels Group", "InterContinental", "Holiday Inn", "Crowne Plaza"]
+  - brand: "Marriott"
+    aliases: ["Marriott Bonvoy"]
+  - brand: "Hilton"
+  - brand: "Wyndham"
+  - brand: "Choice Hotels"
+  - brand: "Best Western"
+
+# Explicit category non-exclusions: in Australia "Hotel" almost always means a
+# pub, and pub/club/winery venues are core steak territory. These categories are
+# reported as category-protected; an explicit Group A brand denial still applies
+# regardless of category (a mis-tagged McDonald's is still a McDonald's).
+never_deny_categories:
+  - pub
+  - bar
+  - sports bar
+  - bistro
+  - steakhouse
+  - char grill
+  - club
+  - rsl
+  - social club
+  - winery
+  - hotel

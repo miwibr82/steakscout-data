@@ -20,7 +20,7 @@ _STEAK_NAME_SIGNAL_RE = re.compile(
 )
 
 
-def _path_tokens(category_path: object) -> list[str]:
+def category_path_tokens(category_path: object) -> list[str]:
     if category_path is None:
         return []
     if isinstance(category_path, str):
@@ -30,6 +30,9 @@ def _path_tokens(category_path: object) -> list[str]:
     else:
         return []
     return [token.strip().lower() for token in raw if token and token.strip()]
+
+
+_path_tokens = category_path_tokens
 
 
 def _contains(tokens: list[str], needle: str) -> bool:

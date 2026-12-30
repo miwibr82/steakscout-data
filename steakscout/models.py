@@ -21,6 +21,7 @@ SteakCut = Literal[
     "other",
 ]
 OpeningHoursSourceKind = Literal["schema_org", "html_text", "pdf", "ocr"]
+MatchedRule = Literal["overture_brand", "alias", "name_prefix"]
 
 ULID_PATTERN = r"^[0-9A-HJKMNP-TV-Z]{26}$"
 
@@ -171,6 +172,9 @@ class Venue(BaseModel):
     name: str
     category: AppCategory
     category_raw: str | None = None
+    basic_category: str | None = None
+    category_path: list[str] | None = None
+    operating_status: str | None = None
     lat: float | None = None
     lon: float | None = None
     street: str | None = None
@@ -187,6 +191,12 @@ class Venue(BaseModel):
     attempts: int = 0
     last_error: str | None = None
     exclusion_reason: ExclusionReason | None = None
+    brand_name: str | None = None
+    brand_wikidata: str | None = None
+    matched_brand: str | None = None
+    matched_rule: MatchedRule | None = None
+    brand_rules_version: int | None = None
+    brand_rules_hash: str | None = None
     offer_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     venue_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     quality_flags: list[str] = Field(default_factory=list)
