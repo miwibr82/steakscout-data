@@ -344,6 +344,7 @@ def _crawl_venue(
     as_of: date,
 ) -> Venue:
     homepage = venue.website
+    assert homepage is not None  # active Venues always originate with a website
     if not _robots_allowed(transport, homepage):
         return _record_failure(
             venue,

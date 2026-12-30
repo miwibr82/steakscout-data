@@ -56,6 +56,18 @@ class AppCategory(str, Enum):
     OTHER = "other"
 
 
+class ExclusionReason(str, Enum):
+    PERMANENTLY_CLOSED = "permanently_closed"
+    LOW_CONFIDENCE = "low_confidence"
+    MISSING_COORDINATES = "missing_coordinates"
+    OUTSIDE_AUSTRALIA = "outside_australia"
+    NO_WEBSITE = "no_website"
+    IRRELEVANT_CATEGORY = "irrelevant_category"
+    NAME_NO_SIGNAL = "name_no_signal"
+    BRAND_DENY = "brand_deny"
+    DUPLICATE = "duplicate"
+
+
 class CrawlResult(str, Enum):
     FOUND = "found"
     COMPLETE = "complete"
@@ -159,13 +171,13 @@ class Venue(BaseModel):
     name: str
     category: AppCategory
     category_raw: str | None = None
-    lat: float
-    lon: float
+    lat: float | None = None
+    lon: float | None = None
     street: str | None = None
     suburb: str | None = None
     postcode: str | None = None
     state: str
-    website: str
+    website: str | None = None
     phone: str | None = None
     evidence_status: EvidenceStatus = EvidenceStatus.UNKNOWN
     publication_state: PublicationState = PublicationState.DRAFT
@@ -174,7 +186,7 @@ class Venue(BaseModel):
     last_checked_at: date | None = None
     attempts: int = 0
     last_error: str | None = None
-    exclusion_reason: str | None = None
+    exclusion_reason: ExclusionReason | None = None
     offer_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     venue_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     quality_flags: list[str] = Field(default_factory=list)

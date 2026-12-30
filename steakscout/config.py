@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import hashlib
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
+
+from .errors import SteakScoutError
 
 DEFAULT_OVERTURE_RELEASE = "2026-12-16.0"
 USER_AGENT = (
@@ -66,6 +70,52 @@ class Bbox:
     def contains(self, lat: float, lon: float) -> bool:
         return self.south <= lat <= self.north and self.west <= lon <= self.east
 
+    @property
+    def hash(self) -> str:
+        key = f"{self.south},{self.west},{self.north},{self.east}"
+        return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
+_RELEASE_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]*$")
+
+
+def validate_release(release: str) -> str:
+    value = release.strip()
+    if not value or ".." in value or not _RELEASE_RE.match(value):
+        raise SteakScoutError(f"Invalid Overture release: {release}")
+    return value
+
+
+def resolve_bbox_selector(
+    config: "Config",
+    *,
+    bbox: Bbox | str | None = None,
+    state: str | None = None,
+    metro: str | None = None,
+) -> Bbox:
+    """Resolve the mutually exclusive bbox/state/metro discovery selectors."""
+    selectors = [value is not None for value in (bbox, state, metro)]
+    if sum(selectors) > 1:
+        raise SteakScoutError("--bbox, --state and --metro are mutually exclusive")
+    if bbox is not None:
+        if isinstance(bbox, Bbox):
+            return bbox
+        try:
+            return Bbox.from_csv(bbox)
+        except ValueError as exc:
+            raise SteakScoutError(str(exc)) from exc
+    if metro is not None:
+        preset = metro.strip().lower()
+        if preset != "melbourne":
+            raise SteakScoutError(f"Unknown metro preset: {metro}")
+        return config.trial_bbox
+    if state is not None:
+        code = state.strip().upper()
+        if code not in STATE_BBOXES:
+            raise SteakScoutError(f"Unknown state selector: {state}")
+        return Bbox(*STATE_BBOXES[code])
+    return config.trial_bbox
+
 
 @dataclass(frozen=True)
 class Config:
@@ -103,6 +153,13 @@ class Config:
     @property
     def cache_dir(self) -> Path:
         return self.root / ".cache"
+
+    @property
+    def overture_cache_dir(self) -> Path:
+        return self.cache_dir / "overture"
+
+    def overture_extract_path(self, release: str, bbox: Bbox) -> Path:
+        return self.overture_cache_dir / release / f"{bbox.hash}.jsonl"
 
     @property
     def http_cache_dir(self) -> Path:
