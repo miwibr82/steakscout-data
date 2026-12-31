@@ -4,6 +4,7 @@ import hashlib
 import heapq
 import json
 import re
+import time
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -14,8 +15,8 @@ from selectolax.lexbor import LexborHTMLParser
 
 from .config import Config
 from .errors import OfflineNetworkError, SteakScoutError
-from .models import CrawlResult, CrawlStats, Venue
-from .state import read_venues, write_venues
+from .models import CrawlResult, CrawlStats, PublicationState, Venue
+from .state import read_venues, update_run_record, write_venues
 
 SKIP_PATH_WORDS = (
     "privacy",
@@ -516,15 +517,34 @@ def crawl(
     max_browser_minutes: int | None = None,
     max_bytes: int | None = None,
 ) -> int:
-    del max_browser_minutes, max_bytes  # Budgets are applied in later milestones.
+    # Browser/byte budgets are applied in later milestones; record the limits.
+    started_at = time.perf_counter()
+    budget = {
+        "max_venues": max_venues,
+        "max_browser_minutes": max_browser_minutes,
+        "max_bytes": max_bytes,
+    }
     venue_ids = _read_plan_queue(config)
     venues = read_venues(config)
-    targets = [venues[venue_id] for venue_id in venue_ids if venue_id in venues]
+    targets = [
+        venues[venue_id]
+        for venue_id in venue_ids
+        if venue_id in venues
+        and venues[venue_id].publication_state
+        not in {PublicationState.CLOSED, PublicationState.EXCLUDED}
+    ]
     if max_venues is not None:
         if max_venues < 0:
             raise SteakScoutError("--max-venues must be non-negative")
         targets = targets[:max_venues]
     if not targets:
+        update_run_record(
+            config,
+            as_of=as_of,
+            stage="crawl",
+            duration_ms=(time.perf_counter() - started_at) * 1000,
+            budget=budget,
+        )
         return 0
 
     transport: FixtureTransport | HttpTransport
@@ -543,4 +563,11 @@ def crawl(
     finally:
         if isinstance(transport, HttpTransport):
             transport.close()
+    update_run_record(
+        config,
+        as_of=as_of,
+        stage="crawl",
+        duration_ms=(time.perf_counter() - started_at) * 1000,
+        budget=budget,
+    )
     return len(targets)

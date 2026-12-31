@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import time
 from datetime import date, timedelta
 
 from .config import Config, TIER_INTERVAL_DAYS
 from .models import EvidenceStatus, PublicationState
-from .state import read_venues, write_venues
+from .state import read_venues, update_run_record, write_venues
 
 
 def derive(config: Config, *, as_of: date) -> int:
     """Recompute publication state, tier and next check date from evidence."""
+    started_at = time.perf_counter()
     venues = read_venues(config)
     for venue in list(venues.values()):
         if venue.publication_state in {
@@ -54,4 +56,10 @@ def derive(config: Config, *, as_of: date) -> int:
         )
 
     write_venues(config, venues.values())
+    update_run_record(
+        config,
+        as_of=as_of,
+        stage="derive",
+        duration_ms=(time.perf_counter() - started_at) * 1000,
+    )
     return len(venues)

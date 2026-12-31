@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -27,9 +28,15 @@ from .geo import (
     timezone_for_coordinates,
 )
 from .identity import (
+    distance_meters,
     generate_ulid,
+    has_usable_coordinates,
+    is_duplicate_row,
+    is_fingerprint_relink,
     make_fingerprint,
+    name_similarity,
     normalise_state_code,
+    phones_match,
 )
 from .models import (
     AppCategory,
@@ -37,7 +44,7 @@ from .models import (
     PublicationState,
     Venue,
 )
-from .state import read_venues, write_venues
+from .state import read_venues, update_run_record, write_venues
 from .taxonomy import (
     category_path_tokens,
     has_steak_name_signal,
@@ -163,7 +170,7 @@ def _write_cache(path: Path, rows: list[OvertureRow]) -> None:
 def _row_matches_bbox(row: OvertureRow, bbox: Bbox) -> bool:
     # Rows without usable coordinates cannot be placed in a bbox but still need
     # evaluating so they become exclusion tombstones rather than disappearing.
-    if not _has_usable_coordinates(row):
+    if not has_usable_coordinates(row.lat, row.lon):
         return True
     assert row.lat is not None and row.lon is not None
     return bbox.contains(row.lat, row.lon)
@@ -267,8 +274,8 @@ def _is_social_or_directory_host(host: str) -> bool:
     return False
 
 
-def _owned_website(row: OvertureRow) -> str | None:
-    for candidate in row.websites:
+def _owned_website_from_list(websites: Iterable[str]) -> str | None:
+    for candidate in websites:
         value = candidate.strip()
         if not value:
             continue
@@ -285,13 +292,46 @@ def _owned_website(row: OvertureRow) -> str | None:
     return None
 
 
-def _has_usable_coordinates(row: OvertureRow) -> bool:
-    return (
-        row.lat is not None
-        and row.lon is not None
-        and math.isfinite(row.lat)
-        and math.isfinite(row.lon)
-    )
+def _owned_website(row: OvertureRow) -> str | None:
+    return _owned_website_from_list(row.websites)
+
+
+def _union_lists(*groups: Iterable[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for group in groups:
+        for item in group:
+            value = item.strip()
+            if value and value not in seen:
+                seen.add(value)
+                result.append(value)
+    return result
+
+
+def _confidence(value: float | None) -> float:
+    if value is None or not math.isfinite(value):
+        return -1.0
+    return value
+
+
+def _row_websites(row: OvertureRow) -> list[str]:
+    return [value.strip() for value in row.websites if value.strip()]
+
+
+def _row_socials(row: OvertureRow) -> list[str]:
+    return [value.strip() for value in row.socials if value.strip()]
+
+
+def _row_phones(row: OvertureRow) -> list[str]:
+    return [value.strip() for value in row.phones if value.strip()]
+
+
+def _venue_phones(venue: Venue) -> list[str]:
+    return _union_lists(venue.phones, [venue.phone] if venue.phone else [])
+
+
+def _venue_websites(venue: Venue) -> list[str]:
+    return _union_lists([venue.website] if venue.website else [], venue.websites)
 
 
 @dataclass(frozen=True)
@@ -388,7 +428,7 @@ _GEO_QUALITY_FLAGS = {POSSIBLE_MISGEOCODE, ADDRESS_REVERSE_GEOCODED}
 def _address_fields(
     row: OvertureRow, resolution: AddressResolution | None
 ) -> dict[str, Any]:
-    usable_coordinates = _has_usable_coordinates(row)
+    usable_coordinates = has_usable_coordinates(row.lat, row.lon)
     lat = row.lat if usable_coordinates else None
     lon = row.lon if usable_coordinates else None
     timezone: str | None
@@ -443,7 +483,7 @@ def _common_updates(
         "operating_status": row.operating_status,
         **address,
         "website": website,
-        "phone": row.phones[0].strip() if row.phones else None,
+        "phone": next(iter(_row_phones(row)), None),
         "venue_confidence": row.overture_confidence,
         "brand_name": row.brand_name,
         "brand_wikidata": row.brand_wikidata,
@@ -470,6 +510,57 @@ def _excluded_updates(reason: ExclusionReason) -> dict[str, Any]:
     }
 
 
+def _merged_link_updates(
+    venue: Venue | None,
+    row: OvertureRow,
+    *,
+    row_first: bool,
+) -> dict[str, list[str]]:
+    existing_websites = _venue_websites(venue) if venue is not None else []
+    existing_socials = list(venue.socials) if venue is not None else []
+    existing_phones = _venue_phones(venue) if venue is not None else []
+    row_websites = _row_websites(row)
+    row_socials = _row_socials(row)
+    row_phones = _row_phones(row)
+    if row_first:
+        return {
+            "websites": _union_lists(row_websites, existing_websites),
+            "socials": _union_lists(row_socials, existing_socials),
+            "phones": _union_lists(row_phones, existing_phones),
+        }
+    return {
+        "websites": _union_lists(existing_websites, row_websites),
+        "socials": _union_lists(existing_socials, row_socials),
+        "phones": _union_lists(existing_phones, row_phones),
+    }
+
+
+def _merged_id_updates(
+    venue: Venue | None,
+    row: OvertureRow,
+    *,
+    row_becomes_primary: bool,
+    old_primary_was_merged: bool = False,
+) -> dict[str, list[str]]:
+    history = list(venue.overture_id_history) if venue is not None else []
+    if venue is not None and venue.overture_id not in history:
+        history.append(venue.overture_id)
+    if row.overture_id not in history:
+        history.append(row.overture_id)
+    merged_ids = list(venue.merged_overture_ids) if venue is not None else []
+    if venue is not None and venue.overture_id != row.overture_id:
+        if row_becomes_primary:
+            if old_primary_was_merged and venue.overture_id not in merged_ids:
+                merged_ids.append(venue.overture_id)
+            merged_ids = [value for value in merged_ids if value != row.overture_id]
+        elif row.overture_id not in merged_ids:
+            merged_ids.append(row.overture_id)
+    return {
+        "overture_id_history": history,
+        "merged_overture_ids": merged_ids,
+    }
+
+
 def _venue_from_row(
     row: OvertureRow,
     as_of: date,
@@ -481,6 +572,7 @@ def _venue_from_row(
     brand_match: BrandMatch | None,
     brand_rules: BrandRules,
     resolution: AddressResolution | None = None,
+    merged_old_primary: bool = False,
 ) -> Venue:
     category_raw = row.category_primary
     address = _address_fields(row, resolution)
@@ -494,6 +586,21 @@ def _venue_from_row(
         website=website,
         fingerprint=fingerprint,
         address=address,
+    )
+    link_updates = _merged_link_updates(existing, row, row_first=True)
+    updates.update(
+        {
+            **_merged_id_updates(
+                existing,
+                row,
+                row_becomes_primary=True,
+                old_primary_was_merged=merged_old_primary,
+            ),
+            **link_updates,
+            "website": website
+            or _owned_website_from_list(link_updates["websites"]),
+            "missing_runs": 0,
+        }
     )
     quality_flags = set(existing.quality_flags if existing is not None else [])
     if resolution is not None:
@@ -514,7 +621,6 @@ def _venue_from_row(
             }
         return Venue(
             id=generate_ulid(as_of),
-            overture_id_history=[row.overture_id],
             first_seen_at=as_of,
             **detail,
             **updates,
@@ -536,6 +642,217 @@ def _venue_from_row(
                 }
             )
     return existing.model_copy(update=updates)
+
+
+def _merge_losing_row_into_venue(
+    venue: Venue,
+    row: OvertureRow,
+    *,
+    as_of: date,
+    exclusion_reason: ExclusionReason | None,
+) -> Venue:
+    """Keep the higher-confidence Venue while retaining the loser's identity/links."""
+    link_updates = _merged_link_updates(venue, row, row_first=False)
+    updates: dict[str, Any] = {
+        **_merged_id_updates(venue, row, row_becomes_primary=False),
+        **link_updates,
+        "website": venue.website
+        or _owned_website_from_list(link_updates["websites"]),
+        "missing_runs": 0,
+    }
+    if (
+        venue.publication_state in {PublicationState.EXCLUDED, PublicationState.CLOSED}
+        and exclusion_reason is None
+    ):
+        updates.update(
+            {
+                "publication_state": PublicationState.DRAFT,
+                "check_tier": "T1",
+                "next_check_at": as_of,
+                "exclusion_reason": None,
+            }
+        )
+    return venue.model_copy(update=updates)
+
+
+def _find_duplicate_target(
+    row: OvertureRow,
+    *,
+    all_venues: dict[str, Venue],
+) -> Venue | None:
+    row_phones = _row_phones(row)
+    row_usable = has_usable_coordinates(row.lat, row.lon)
+    best: tuple[tuple[Any, ...], Venue] | None = None
+    for venue in all_venues.values():
+        venue_phones = _venue_phones(venue)
+        venue_usable = has_usable_coordinates(venue.lat, venue.lon)
+        if not is_duplicate_row(
+            name_a=row.name,
+            name_b=venue.name,
+            phone_a=row_phones,
+            phone_b=venue_phones,
+            lat_a=row.lat if row_usable else None,
+            lon_a=row.lon if row_usable else None,
+            lat_b=venue.lat if venue_usable else None,
+            lon_b=venue.lon if venue_usable else None,
+        ):
+            continue
+        phone_match = phones_match(row_phones, venue_phones)
+        if row_usable and venue_usable:
+            assert row.lat is not None and row.lon is not None
+            assert venue.lat is not None and venue.lon is not None
+            distance = distance_meters(row.lat, row.lon, venue.lat, venue.lon)
+        else:
+            distance = math.inf
+        similarity = name_similarity(row.name, venue.name)
+        key: tuple[Any, ...] = (
+            0 if phone_match else 1,
+            distance,
+            -similarity,
+            venue.id,
+        )
+        if best is None or key < best[0]:
+            best = (key, venue)
+    return best[1] if best is not None else None
+
+
+def _find_relink_target(
+    row: OvertureRow,
+    fingerprint: str,
+    *,
+    all_venues: dict[str, Venue],
+    current_row_ids: set[str],
+    matched_venue_ids: set[str],
+) -> Venue | None:
+    if not has_usable_coordinates(row.lat, row.lon):
+        return None
+    best: tuple[tuple[float, str], Venue] | None = None
+    for venue in all_venues.values():
+        if venue.id in matched_venue_ids:
+            continue
+        if venue.overture_id in current_row_ids:
+            continue
+        if not is_fingerprint_relink(
+            fingerprint_a=fingerprint,
+            fingerprint_b=venue.fingerprint,
+            lat_a=row.lat,
+            lon_a=row.lon,
+            lat_b=venue.lat,
+            lon_b=venue.lon,
+        ):
+            continue
+        assert row.lat is not None and row.lon is not None
+        assert venue.lat is not None and venue.lon is not None
+        distance = distance_meters(row.lat, row.lon, venue.lat, venue.lon)
+        key = (distance, venue.id)
+        if best is None or key < best[0]:
+            best = (key, venue)
+    return best[1] if best is not None else None
+
+
+def _venue_duplicate_key(
+    venue: Venue, other: Venue
+) -> tuple[Any, ...] | None:
+    venue_phones = _venue_phones(venue)
+    other_phones = _venue_phones(other)
+    venue_usable = has_usable_coordinates(venue.lat, venue.lon)
+    other_usable = has_usable_coordinates(other.lat, other.lon)
+    if not is_duplicate_row(
+        name_a=venue.name,
+        name_b=other.name,
+        phone_a=venue_phones,
+        phone_b=other_phones,
+        lat_a=venue.lat if venue_usable else None,
+        lon_a=venue.lon if venue_usable else None,
+        lat_b=other.lat if other_usable else None,
+        lon_b=other.lon if other_usable else None,
+    ):
+        return None
+    phone_match = phones_match(venue_phones, other_phones)
+    if venue_usable and other_usable:
+        assert venue.lat is not None and venue.lon is not None
+        assert other.lat is not None and other.lon is not None
+        distance = distance_meters(venue.lat, venue.lon, other.lat, other.lon)
+    else:
+        distance = math.inf
+    similarity = name_similarity(venue.name, other.name)
+    return (0 if phone_match else 1, distance, -similarity, other.id)
+
+
+def _merge_duplicate_venues(winner: Venue, loser: Venue) -> Venue:
+    websites = _union_lists(_venue_websites(winner), _venue_websites(loser))
+    socials = _union_lists(winner.socials, loser.socials)
+    phones = _union_lists(_venue_phones(winner), _venue_phones(loser))
+    history = _union_lists(
+        winner.overture_id_history,
+        [winner.overture_id],
+        loser.overture_id_history,
+        [loser.overture_id],
+    )
+    merged_ids = _union_lists(
+        winner.merged_overture_ids,
+        [loser.overture_id] if loser.overture_id != winner.overture_id else [],
+        loser.merged_overture_ids,
+    )
+    merged_ids = [value for value in merged_ids if value != winner.overture_id]
+    return winner.model_copy(
+        update={
+            "overture_id_history": history,
+            "merged_overture_ids": merged_ids,
+            "websites": websites,
+            "socials": socials,
+            "phones": phones,
+            "website": winner.website
+            or _owned_website_from_list(websites),
+        }
+    )
+
+
+def _reconcile_duplicate_venues(
+    all_venues: dict[str, Venue],
+    *,
+    matched_venue_ids: set[str],
+) -> None:
+    """Merge pre-existing duplicate Venue records touched by this discovery run."""
+    touched = sorted(
+        (
+            all_venues[venue_id]
+            for venue_id in matched_venue_ids
+            if venue_id in all_venues
+        ),
+        key=lambda venue: venue.id,
+    )
+    for touched_venue in touched:
+        current = all_venues.get(touched_venue.id)
+        if current is None:
+            continue
+        while True:
+            best: tuple[tuple[Any, ...], Venue] | None = None
+            for candidate in all_venues.values():
+                if candidate.id == current.id:
+                    continue
+                key = _venue_duplicate_key(current, candidate)
+                if key is None:
+                    continue
+                if best is None or key < best[0]:
+                    best = (key, candidate)
+            if best is None:
+                break
+            candidate = best[1]
+            all_venues.pop(current.id, None)
+            all_venues.pop(candidate.id, None)
+            if _confidence(current.venue_confidence) > _confidence(
+                candidate.venue_confidence
+            ):
+                winner, loser = current, candidate
+            else:
+                winner, loser = candidate, current
+            merged = _merge_duplicate_venues(winner, loser).model_copy(
+                update={"missing_runs": 0}
+            )
+            all_venues[merged.id] = merged
+            matched_venue_ids.add(merged.id)
+            current = merged
 
 
 def _stored_hard_exclusion_reason(
@@ -592,6 +909,18 @@ def _reevaluate_brand_rules(
     return venue.model_copy(update=updates)
 
 
+def _venue_overture_ids(venue: Venue) -> list[str]:
+    ids: list[str] = []
+    for value in (
+        venue.overture_id,
+        *venue.overture_id_history,
+        *venue.merged_overture_ids,
+    ):
+        if value and value not in ids:
+            ids.append(value)
+    return ids
+
+
 def discover(
     config: Config,
     *,
@@ -604,6 +933,7 @@ def discover(
     offline: bool = False,
 ) -> int:
     """Turn Overture Candidates in the selected extract into Venues or tombstones."""
+    started_at = time.perf_counter()
     resolved_bbox = resolve_bbox_selector(
         config, bbox=bbox, state=state, metro=metro
     )
@@ -618,11 +948,16 @@ def discover(
     brand_rules = load_brand_rules(config)
     geo_resolver: GeoResolver = load_geo_resolver(config)
     all_venues = read_venues(config)
-    existing_by_overture = {
-        venue.overture_id: venue for venue in all_venues.values()
-    }
 
-    discovered = 0
+    current_row_ids = {row.overture_id for row in rows}
+    id_to_venue: dict[str, str] = {}
+    for venue in all_venues.values():
+        for overture_id in _venue_overture_ids(venue):
+            id_to_venue.setdefault(overture_id, venue.id)
+
+    matched_venue_ids: set[str] = set()
+    discovered_ids: set[str] = set()
+
     for row in rows:
         category = map_category(
             row.basic_category, row.category_primary, row.category_path
@@ -649,22 +984,153 @@ def discover(
             )
             if not resolution.suburb:
                 reason = ExclusionReason.ADDRESS_UNRESOLVED
-        existing = existing_by_overture.get(row.overture_id)
-        venue = _venue_from_row(
-            row,
-            as_of,
-            existing,
-            exclusion_reason=reason,
-            category=category,
-            website=website,
-            brand_match=brand_match,
-            brand_rules=brand_rules,
-            resolution=resolution,
+        address = _address_fields(row, resolution)
+        fingerprint = make_fingerprint(
+            row.name, address["suburb"], address["postcode"]
         )
+
+        existing_id = id_to_venue.get(row.overture_id)
+        existing = all_venues.get(existing_id) if existing_id else None
+        if existing is not None:
+            if existing.overture_id == row.overture_id:
+                venue = _venue_from_row(
+                    row,
+                    as_of,
+                    existing,
+                    exclusion_reason=reason,
+                    category=category,
+                    website=website,
+                    brand_match=brand_match,
+                    brand_rules=brand_rules,
+                    resolution=resolution,
+                )
+            elif (
+                existing.overture_id not in current_row_ids
+                or _confidence(row.overture_confidence)
+                > _confidence(existing.venue_confidence)
+            ):
+                venue = _venue_from_row(
+                    row,
+                    as_of,
+                    existing,
+                    exclusion_reason=reason,
+                    category=category,
+                    website=website,
+                    brand_match=brand_match,
+                    brand_rules=brand_rules,
+                    resolution=resolution,
+                    merged_old_primary=existing.overture_id in current_row_ids,
+                )
+            else:
+                venue = _merge_losing_row_into_venue(
+                    existing,
+                    row,
+                    as_of=as_of,
+                    exclusion_reason=reason,
+                )
+        else:
+            relink_target = _find_relink_target(
+                row,
+                fingerprint,
+                all_venues=all_venues,
+                current_row_ids=current_row_ids,
+                matched_venue_ids=matched_venue_ids,
+            )
+            if relink_target is not None:
+                venue = _venue_from_row(
+                    row,
+                    as_of,
+                    relink_target,
+                    exclusion_reason=reason,
+                    category=category,
+                    website=website,
+                    brand_match=brand_match,
+                    brand_rules=brand_rules,
+                    resolution=resolution,
+                )
+            else:
+                duplicate_target = _find_duplicate_target(
+                    row, all_venues=all_venues
+                )
+                if duplicate_target is not None:
+                    if _confidence(row.overture_confidence) > _confidence(
+                        duplicate_target.venue_confidence
+                    ):
+                        venue = _venue_from_row(
+                            row,
+                            as_of,
+                            duplicate_target,
+                            exclusion_reason=reason,
+                            category=category,
+                            website=website,
+                            brand_match=brand_match,
+                            brand_rules=brand_rules,
+                            resolution=resolution,
+                            merged_old_primary=True,
+                        )
+                    else:
+                        venue = _merge_losing_row_into_venue(
+                            duplicate_target,
+                            row,
+                            as_of=as_of,
+                            exclusion_reason=reason,
+                        )
+                else:
+                    venue = _venue_from_row(
+                        row,
+                        as_of,
+                        None,
+                        exclusion_reason=reason,
+                        category=category,
+                        website=website,
+                        brand_match=brand_match,
+                        brand_rules=brand_rules,
+                        resolution=resolution,
+                    )
+
         all_venues[venue.id] = venue
-        existing_by_overture[row.overture_id] = venue
+        for overture_id in _venue_overture_ids(venue):
+            id_to_venue[overture_id] = venue.id
+        id_to_venue[row.overture_id] = venue.id
+        matched_venue_ids.add(venue.id)
         if reason is None:
-            discovered += 1
+            discovered_ids.add(venue.id)
+
+    _reconcile_duplicate_venues(
+        all_venues, matched_venue_ids=matched_venue_ids
+    )
+
+    # Track consecutive runs where an active Venue's Overture ID disappeared.
+    for venue_id, venue in list(all_venues.items()):
+        if venue.id in matched_venue_ids:
+            continue
+        if venue.publication_state not in {
+            PublicationState.DRAFT,
+            PublicationState.IN_REVIEW,
+            PublicationState.PUBLISHED,
+            PublicationState.UNPUBLISHED,
+        }:
+            continue
+        if (
+            venue.lat is not None
+            and venue.lon is not None
+            and not resolved_bbox.contains(venue.lat, venue.lon)
+        ):
+            continue
+        missing_runs = venue.missing_runs + 1
+        if missing_runs >= 2:
+            all_venues[venue_id] = venue.model_copy(
+                update={
+                    "missing_runs": missing_runs,
+                    "publication_state": PublicationState.CLOSED,
+                    "check_tier": "T0",
+                    "next_check_at": None,
+                }
+            )
+        else:
+            all_venues[venue_id] = venue.model_copy(
+                update={"missing_runs": missing_runs}
+            )
 
     # Re-evaluate every stale Venue when the curated config changes, even for
     # Venues not present in this run's bbox extract. This covers both lifting
@@ -683,4 +1149,10 @@ def discover(
         )
 
     write_venues(config, all_venues.values())
-    return discovered
+    update_run_record(
+        config,
+        as_of=as_of,
+        stage="discover",
+        duration_ms=(time.perf_counter() - started_at) * 1000,
+    )
+    return len(discovered_ids)

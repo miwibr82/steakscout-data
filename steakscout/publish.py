@@ -5,11 +5,12 @@ import hashlib
 import json
 from datetime import date, datetime, time, timezone
 from pathlib import Path
+from time import perf_counter
 
 from .config import Config
 from .errors import SteakScoutError
 from .geo import timezone_for_coordinates
-from .state import read_venues
+from .state import read_venues, update_run_record
 from .models import (
     EvidenceStatus,
     Manifest,
@@ -116,6 +117,7 @@ def publish(
         raise SteakScoutError(
             f"Store '{store}' is not implemented in the walking skeleton"
         )
+    started_at = perf_counter()
 
     venues = sorted(
         (
@@ -188,4 +190,10 @@ def publish(
         encoding="utf-8",
     )
     (out_dir / "_headers").write_text(_HEADERS, encoding="utf-8")
+    update_run_record(
+        config,
+        as_of=as_of or date.today(),
+        stage="publish",
+        duration_ms=(perf_counter() - started_at) * 1000,
+    )
     return len(published)

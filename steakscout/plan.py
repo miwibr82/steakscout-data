@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import date
 
 from .config import Config
 from .errors import SteakScoutError
 from .models import PublicationState
-from .state import read_venues
+from .state import read_venues, update_run_record
 
 
 def plan_venues(
@@ -17,6 +18,7 @@ def plan_venues(
     as_of: date,
 ) -> list[str]:
     """Select Venues due for a crawl visit and write the local crawl queue."""
+    started_at = time.perf_counter()
     active_states = {
         PublicationState.DRAFT,
         PublicationState.IN_REVIEW,
@@ -51,5 +53,12 @@ def plan_venues(
         )
         + "\n",
         encoding="utf-8",
+    )
+    update_run_record(
+        config,
+        as_of=as_of,
+        stage="plan",
+        duration_ms=(time.perf_counter() - started_at) * 1000,
+        budget={"max_venues": max_venues},
     )
     return venue_ids

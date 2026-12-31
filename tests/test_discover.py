@@ -13,8 +13,13 @@ DEFAULT_RELEASE = "2026-12-16.0"
 
 
 def _base_row(**overrides: object) -> dict:
+    overture_id = str(
+        overrides.get("overture_id", "08f2f6f6-0000-7000-8000-000000000001")
+    )
+    suffix = int(overture_id[-3:]) if overture_id[-3:].isdigit() else 1
+    phone = "+61 3 9217 9500" if suffix == 1 else f"+61 3 9217 {suffix:04d}"
     row = {
-        "overture_id": "08f2f6f6-0000-7000-8000-000000000001",
+        "overture_id": overture_id,
         "name": "Taylors Lakes Hotel",
         "basic_category": "bar",
         "category_primary": "pub",
@@ -24,7 +29,7 @@ def _base_row(**overrides: object) -> dict:
         "websites": ["https://www.taylorslakeshotel.com.au/"],
         "socials": ["https://www.facebook.com/taylorslakeshotel"],
         "emails": ["info@taylorslakeshotel.com.au"],
-        "phones": ["+61 3 9217 9500"],
+        "phones": [phone],
         "brand_name": None,
         "brand_wikidata": None,
         "address_freeform": "7 Melton Highway",

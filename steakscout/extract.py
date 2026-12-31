@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import date
 
 from .config import Config
 from .crawl import page_cache_path
 from .menu import extract_specials_from_html, special_identity_key
 from .models import CrawlResult, EvidenceStatus, Special, Venue
-from .state import read_venues, write_venues
+from .state import read_venues, update_run_record, write_venues
 
 SOURCE_BASE_CONFIDENCE: dict[str, float] = {
     "pdf": 0.82,
@@ -50,6 +51,7 @@ def extract(
     ruleset_version: str | None = None,
 ) -> int:
     del ruleset_version  # Extraction cache keying arrives with a later ticket.
+    started_at = time.perf_counter()
     venues = read_venues(config)
     processed = 0
     for venue in venues.values():
@@ -91,4 +93,10 @@ def extract(
 
     if processed:
         write_venues(config, venues.values())
+    update_run_record(
+        config,
+        as_of=as_of,
+        stage="extract",
+        duration_ms=(time.perf_counter() - started_at) * 1000,
+    )
     return processed
