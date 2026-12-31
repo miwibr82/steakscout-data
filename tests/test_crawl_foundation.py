@@ -102,7 +102,7 @@ def test_robots_s3_access_denied_is_robots_unavailable(
     _run_to_crawl(workspace, run_cli)
 
     venue = _state_records(workspace)[0]
-    assert venue["crawl_result"] == "complete"
+    assert venue["crawl_result"] == "found"
     assert venue["blocked_reason"] is None
     assert venue["crawl_stats"]["html"] == 2
 
@@ -120,7 +120,7 @@ def test_robots_s3_no_such_key_is_robots_unavailable(
     _run_to_crawl(workspace, run_cli)
 
     venue = _state_records(workspace)[0]
-    assert venue["crawl_result"] == "complete"
+    assert venue["crawl_result"] == "found"
     assert venue["blocked_reason"] is None
 
 

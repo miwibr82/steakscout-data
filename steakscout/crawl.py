@@ -3,24 +3,27 @@ from __future__ import annotations
 import hashlib
 import heapq
 import json
+import math
 import re
 import shutil
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Protocol
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 from protego import Protego
 from selectolax.lexbor import LexborHTMLParser
 
 from .config import Config
 from .errors import OfflineNetworkError, SteakScoutError
+from .menu import extract_specials_from_html, has_steak_subject
 from .models import (
     CrawlResult,
     CrawlStats,
     EvidenceStatus,
+    MenuLink,
     PendingLink,
     PublicationState,
     Venue,
@@ -31,59 +34,248 @@ from .state import read_venues, update_run_record, write_venues
 # SPEC §6.1.2: a truncated Venue resumes from pending_links with its caps
 # raised 1.5x for that visit. Used in _crawl_venue when pending links exist.
 TRUNCATED_RESUME_CAP_FACTOR = 1.5
-# _score_link starts every link at 1.0, so a higher score means a priority
-# link (specials/menu/day terms). When such a link is disallowed by robots.txt
-# and left uninspected, SPEC §8.1.1 sets partial_block.
-HIGH_PRIORITY_LINK_SCORE = 1.0
 
-SKIP_PATH_WORDS = (
+# SPEC §6.1.2 frontier priorities. Scores sit in 10-point bands so a higher
+# priority always outranks a lower one, while relevance breaks ties within a
+# band. Rejected links score 0.0 and never enter the frontier.
+PRIORITY_SCORES: dict[str, float] = {
+    "P0": 40.0,
+    "P1": 30.0,
+    "P2": 20.0,
+    "P3": 10.0,
+}
+# Any P0-P2 link disallowed by robots.txt marks partial_block (SPEC §8.1.1).
+HIGH_PRIORITY_LINK_SCORE = PRIORITY_SCORES["P2"]
+
+# SPEC §6.1.2 "Never" paths: access/account/policy/careers/order/booking and
+# other-location paths. Booking platforms are never scraped (SPEC §7.4).
+NEVER_PATH_TOKENS = frozenset(
+    {
+        "privacy",
+        "terms",
+        "tos",
+        "login",
+        "signin",
+        "auth",
+        "oauth",
+        "authenticate",
+        "sign-in",
+        "logout",
+        "register",
+        "account",
+        "cart",
+        "checkout",
+        "order",
+        "orders",
+        "ordering",
+        "careers",
+        "career",
+        "jobs",
+        "job",
+        "wp-admin",
+        "locations",
+        "location",
+        "branches",
+        "branch",
+        "stores",
+        "booking",
+        "bookings",
+        "book",
+        "reserve",
+        "reservation",
+        "reservations",
+        "social",
+        "socials",
+        "facebook",
+        "instagram",
+        "twitter",
+        "tiktok",
+        "youtube",
+        "linkedin",
+        "pinterest",
+        "linktree",
+        "threads",
+    }
+)
+NEVER_ANCHOR_PHRASES = (
     "privacy",
     "terms",
+    "terms and conditions",
     "login",
+    "log in",
+    "sign in",
     "signin",
+    "register",
+    "my account",
+    "account",
     "cart",
     "checkout",
+    "order",
+    "order online",
+    "order now",
     "careers",
     "jobs",
-    "wp-admin",
-    "account",
+    "other locations",
     "locations",
+    "location",
+    "view location",
+    "book",
+    "book a table",
+    "book now",
+    "booking",
+    "reserve",
+    "reservations",
+    "facebook",
+    "instagram",
+    "twitter",
+    "tiktok",
+    "youtube",
+    "linkedin",
+    "pinterest",
+    "linktree",
+    "threads",
+)
+SOCIAL_HOSTS = frozenset(
+    {
+        "facebook.com",
+        "instagram.com",
+        "twitter.com",
+        "x.com",
+        "tiktok.com",
+        "youtube.com",
+        "linkedin.com",
+        "pinterest.com",
+        "linktr.ee",
+        "threads.net",
+    }
 )
 
-ASSET_SUFFIXES = (
-    ".pdf",
+PDF_SUFFIXES = (".pdf",)
+IMAGE_SUFFIXES = (
     ".jpg",
     ".jpeg",
     ".png",
     ".gif",
     ".webp",
     ".svg",
+    ".bmp",
+    ".avif",
+)
+OTHER_ASSET_SUFFIXES = (
     ".css",
     ".js",
+    ".mjs",
+    ".json",
+    ".xml",
     ".zip",
     ".doc",
     ".docx",
+    ".xls",
+    ".xlsx",
+    ".ico",
+    ".mp3",
+    ".mp4",
+    ".mov",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".eot",
 )
 
-SCORE_TERMS: tuple[tuple[tuple[str, ...], float], ...] = (
-    (("steak",), 8.0),
-    (
-        (
-            "special",
-            "specials",
-            "deal",
-            "deals",
-            "offer",
-            "offers",
-            "whats-on",
-            "what's-on",
-            "events",
-            "nightly",
-        ),
-        6.0,
-    ),
-    (("menu", "menus", "dining", "food", "bistro", "sports-bar"), 4.0),
-    (("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"), 3.0),
+SPECIAL_TERMS = (
+    "steak",
+    "special",
+    "specials",
+    "deal",
+    "deals",
+    "offer",
+    "offers",
+    "whats on",
+    "what's on",
+    "events",
+    "event",
+    "nightly",
+    "daily",
+    "weekly",
+    "night",
+)
+DAY_TERMS = (
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+    "mon",
+    "tue",
+    "tues",
+    "wed",
+    "weds",
+    "thu",
+    "thur",
+    "thurs",
+    "fri",
+    "sat",
+    "sun",
+)
+MENU_TERMS = (
+    "menu",
+    "menus",
+    "dining",
+    "food",
+    "bistro",
+    "sports bar",
+    "sports-bar",
+    "sportsbar",
+    "lunch",
+    "dinner",
+    "mains",
+)
+HOURS_TERMS = (
+    "hours",
+    "opening hours",
+    "trading hours",
+    "opening times",
+    "trading times",
+    "opening-hours",
+    "trading-hours",
+)
+NEGATIVE_TERMS = (
+    "drinks",
+    "drink",
+    "wine",
+    "wines",
+    "beer",
+    "beers",
+    "cocktail",
+    "cocktails",
+    "dessert",
+    "desserts",
+    "kids",
+    "kid",
+    "gallery",
+    "functions",
+    "function",
+    "weddings",
+    "wedding",
+    "shop",
+    "news",
+    "blog",
+    "blogs",
+)
+IMAGE_SKIP_TERMS = (
+    "icon",
+    "icons",
+    "logo",
+    "favicon",
+    "hero",
+    "banner",
+    "decor",
+    "decoration",
+    "sprite",
+    "spacer",
+    "placeholder",
 )
 
 GENERIC_ANCHORS = {
@@ -416,24 +608,262 @@ def derive_label(anchor: str | None, url: str, default: str | None = None) -> st
     return _truncate_words(host or url)
 
 
-def _score_link(url: str, anchor: str) -> float:
+def _normalise_text(value: str) -> str:
+    value = value.lower().replace("'", "").replace("\u2019", "")
+    return re.sub(r"[^a-z0-9]+", " ", value).strip()
+
+
+def _has_term(text: str, terms: tuple[str, ...]) -> bool:
+    form = _normalise_text(text)
+    if not form:
+        return False
+    padded = f" {form} "
+    compact = form.replace(" ", "")
+    for term in terms:
+        normalised = _normalise_text(term)
+        if not normalised:
+            continue
+        if f" {normalised} " in padded:
+            return True
+        if len(normalised) >= 5 and normalised.replace(" ", "") in compact:
+            return True
+    return False
+
+
+def _has_any_phrase(text: str, phrases: tuple[str, ...]) -> bool:
+    """Strict whole-word/phrase match for never-priority anchors."""
+    form = _normalise_text(text)
+    if not form:
+        return False
+    padded = f" {form} "
+    return any(
+        f" {_normalise_text(phrase)} " in padded
+        for phrase in phrases
+        if _normalise_text(phrase)
+    )
+
+
+def _path_tokens(path: str) -> set[str]:
+    decoded = unquote(path).lower()
+    return {token for token in re.split(r"[/._\-\s]+", decoded) if token}
+
+
+def _is_never_link(path: str, anchor: str) -> bool:
+    decoded = unquote(path).lower()
+    if "wp-admin" in decoded:
+        return True
+    if _path_tokens(path) & NEVER_PATH_TOKENS:
+        return True
+    if _has_any_phrase(anchor, NEVER_ANCHOR_PHRASES):
+        return True
+    return False
+
+
+def link_kind(url: str) -> str:
+    """Return the frontier kind for a URL: page, pdf, image, or other asset."""
+    path = unquote(urlsplit(url).path).lower()
+    if path.endswith(PDF_SUFFIXES):
+        return "pdf"
+    if path.endswith(IMAGE_SUFFIXES):
+        return "image"
+    if path.endswith(OTHER_ASSET_SUFFIXES):
+        return "asset"
+    return "page"
+
+
+def link_priority(
+    url: str,
+    anchor: str = "",
+    *,
+    page_url: str = "",
+    page_context: str = "",
+    nearby: str = "",
+) -> str | None:
+    """Classify a same-domain link into P0-P3, or None for a never-fetch link.
+
+    Scoring combines anchor text, URL path/query and surrounding/page context.
+    """
     parsed = urlsplit(url)
-    haystack = f"{parsed.path} {parsed.query} {anchor}".lower()
-    score = 1.0
-    for terms, weight in SCORE_TERMS:
-        if any(term in haystack for term in terms):
-            score += weight
-    return score
+    if parsed.scheme not in {"http", "https"}:
+        return None
+    path = unquote(parsed.path or "/")
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    if host in SOCIAL_HOSTS:
+        return None
+    if _is_never_link(path, anchor):
+        return None
+    is_contact = bool(_path_tokens(path) & {"contact", "contacts"}) or _has_any_phrase(
+        anchor, ("contact", "contacts")
+    )
+    if is_contact and not _has_term(f"{path} {anchor} {nearby}", HOURS_TERMS):
+        return None
+
+    kind = link_kind(url)
+    if kind == "asset":
+        return None
+
+    hay = f"{path} {unquote(parsed.query)} {anchor} {nearby}"
+    source_path = unquote(urlsplit(page_url).path) if page_url else ""
+    source_context = f"{source_path} {page_context}"
+
+    if kind in {"pdf", "image"}:
+        if kind == "image" and _has_term(f"{hay} {source_path}", IMAGE_SKIP_TERMS):
+            return None
+        asset_context = f"{hay} {source_context}"
+        has_special = _has_term(asset_context, SPECIAL_TERMS) or _has_term(
+            asset_context, DAY_TERMS
+        )
+        has_menu = _has_term(asset_context, MENU_TERMS)
+        if not (has_special or has_menu):
+            return None
+        return "P1" if has_special else "P2"
+
+    if path.strip("/") == "":
+        return "P0"
+    if _has_term(hay, HOURS_TERMS):
+        return "P0"
+    if _has_term(hay, SPECIAL_TERMS) or _has_term(hay, DAY_TERMS):
+        return "P1"
+    if _has_term(hay, MENU_TERMS):
+        return "P2"
+    return "P3"
 
 
-def _extract_links(html: str, base_url: str) -> list[tuple[str, str, float]]:
+def priority_for_score(score: float) -> str:
+    if score >= PRIORITY_SCORES["P0"]:
+        return "P0"
+    if score >= PRIORITY_SCORES["P1"]:
+        return "P1"
+    if score >= PRIORITY_SCORES["P2"]:
+        return "P2"
+    return "P3"
+
+
+def _score_link(
+    url: str,
+    anchor: str,
+    *,
+    page_url: str = "",
+    page_context: str = "",
+    nearby: str = "",
+) -> float:
+    priority = link_priority(
+        url,
+        anchor,
+        page_url=page_url,
+        page_context=page_context,
+        nearby=nearby,
+    )
+    if priority is None:
+        return 0.0
+    parsed = urlsplit(url)
+    if link_kind(url) in {"pdf", "image"}:
+        # Asset relevance also comes from the page on which it was linked.
+        source_path = unquote(urlsplit(page_url).path) if page_url else ""
+        hay = (
+            f"{unquote(parsed.path)} {unquote(parsed.query)} {anchor} "
+            f"{nearby} {source_path} {page_context}"
+        )
+    else:
+        hay = f"{unquote(parsed.path)} {unquote(parsed.query)} {anchor} {nearby}"
+    positive_groups = (
+        SPECIAL_TERMS,
+        DAY_TERMS,
+        MENU_TERMS,
+        HOURS_TERMS,
+        ("opening", "trading", "contact"),
+    )
+    positives = sum(1 for group in positive_groups if _has_term(hay, group))
+    negatives = sum(
+        1
+        for term in NEGATIVE_TERMS
+        if f" {_normalise_text(term)} " in f" {_normalise_text(hay)} "
+    )
+    bonus = max(0.0, min(9.0, positives * 0.75 - negatives * 1.25))
+    return PRIORITY_SCORES[priority] + bonus
+
+
+def _nearby_context(node: object, anchor: str) -> str:
+    """Short surrounding text used for anchor-adjacent scoring (SPEC §6.1.2)."""
+    allowed_tags = {"li", "p", "td", "th", "dd", "dt", "figcaption", "span", "div", "section"}
+    parts: list[str] = []
+    try:
+        prev = getattr(node, "prev", None)
+        if prev is not None:
+            prev_tag = (getattr(prev, "tag", "") or "").lower()
+            if prev_tag and prev_tag not in {"script", "style", "a", "button", "nav"}:
+                previous_text = prev.text(separator=" ", strip=True) or ""
+                if previous_text:
+                    parts.append(previous_text[:160])
+    except Exception:
+        pass
+    try:
+        parent = getattr(node, "parent", None)
+        if parent is not None:
+            parent_tag = (getattr(parent, "tag", "") or "").lower()
+            if parent_tag in allowed_tags:
+                # Only use a container's text when this is its sole link.
+                try:
+                    link_count = len(parent.css("a"))
+                except Exception:
+                    link_count = 1
+                if link_count <= 1:
+                    parent_text = parent.text(separator=" ", strip=True) or ""
+                    if parent_text:
+                        parts.append(parent_text[:240])
+    except Exception:
+        pass
+    context = _clean_text(" ".join(parts))
+    if anchor and context:
+        # Drop a duplicated anchor from the surrounding text.
+        context = context.replace(anchor, " ", 1)
+    return _clean_text(context)[:240]
+
+
+def _parse_dimension(value: str | None) -> int | None:
+    if not value:
+        return None
+    match = re.match(r"\s*(\d+)", value)
+    return int(match.group(1)) if match else None
+
+
+def _is_tiny_image(node: object) -> bool:
+    attrs = getattr(node, "attributes", {}) or {}
+    width = _parse_dimension(attrs.get("width"))
+    height = _parse_dimension(attrs.get("height"))
+    if width is not None and width < 300:
+        return True
+    if height is not None and height < 300:
+        return True
+    return False
+
+
+def _extract_links(
+    html: str, base_url: str, *, page_context: str = ""
+) -> list[tuple[str, str, float]]:
     tree = LexborHTMLParser(html)
     base_host = urlsplit(base_url).hostname or ""
+    title_node = tree.css_first("title")
+    title = _clean_text(title_node.text(strip=True)) if title_node else ""
+    heading_node = tree.css_first("h1")
+    heading = _clean_text(heading_node.text(strip=True)) if heading_node else ""
+    context = _clean_text(f"{page_context} {title} {heading}")[:240]
     seen: set[str] = set()
     links: list[tuple[str, str, float]] = []
+
+    candidates: list[tuple[object, str, str]] = []
     for node in tree.css("a[href]"):
-        href = (node.attributes.get("href") or "").strip()
-        if not href or href.startswith(("#", "mailto:", "tel:", "javascript:")):
+        candidates.append((node, "href", ""))
+    for node in tree.css("img[src]"):
+        if _is_tiny_image(node):
+            continue
+        attrs = node.attributes or {}
+        alt = _clean_text(str(attrs.get("alt") or attrs.get("title") or ""))
+        candidates.append((node, "src", alt))
+
+    for node, attr, fallback_anchor in candidates:
+        href = (node.attributes.get(attr) or "").strip()
+        if not href or href.startswith(("#", "mailto:", "tel:", "javascript:", "data:")):
             continue
         absolute = urljoin(base_url, href)
         parsed = urlsplit(absolute)
@@ -445,19 +875,35 @@ def _extract_links(html: str, base_url: str) -> list[tuple[str, str, float]]:
             or host.removeprefix("www.") != base_host.removeprefix("www.")
         ):
             continue
-        path_lower = parsed.path.lower()
-        if any(word in path_lower for word in SKIP_PATH_WORDS):
-            continue
-        if path_lower.endswith(ASSET_SUFFIXES):
+        if host.removeprefix("www.") in SOCIAL_HOSTS:
             continue
         clean_url = urlunsplit(
             (parsed.scheme, parsed.netloc, parsed.path or "/", parsed.query, "")
         )
-        if clean_url in seen or clean_url == base_url:
+        if clean_url == base_url:
+            continue
+        anchor = fallback_anchor or _clean_text(node.text(strip=True))
+        nearby = _nearby_context(node, anchor)
+        priority = link_priority(
+            clean_url,
+            anchor,
+            page_url=base_url,
+            page_context=context,
+            nearby=nearby,
+        )
+        if priority is None:
+            continue
+        if clean_url in seen:
             continue
         seen.add(clean_url)
-        anchor = _clean_text(node.text(strip=True))
-        links.append((clean_url, anchor, _score_link(clean_url, anchor)))
+        score = _score_link(
+            clean_url,
+            anchor,
+            page_url=base_url,
+            page_context=context,
+            nearby=nearby,
+        )
+        links.append((clean_url, anchor, score))
     return links
 
 
@@ -522,9 +968,181 @@ def _record_failure(
             "last_error": last_error,
             "http_status": http_status,
             "blocked_reason": blocked_reason,
+            "crawl_stats": CrawlStats(),
+            "caps_hit": [],
+            "pending_links": [],
+            "quality_flags": [
+                flag
+                for flag in venue.quality_flags
+                if flag != "crawl_truncated"
+            ],
         }
     )
     return with_schedule(updated, as_of)
+
+
+@dataclass(frozen=True)
+class _VenueCaps:
+    html: int
+    pdfs: int
+    ocr_pages: int
+    images: int
+    html_bytes: int
+    pdf_bytes: int
+    image_bytes: int
+    render_ms: int
+
+
+def _venue_caps(config: Config, *, resume: bool) -> _VenueCaps:
+    factor = TRUNCATED_RESUME_CAP_FACTOR if resume else 1.0
+
+    def scaled(value: int) -> int:
+        return int(math.ceil(value * factor))
+
+    return _VenueCaps(
+        html=scaled(config.max_html_pages),
+        pdfs=scaled(config.max_pdfs),
+        ocr_pages=scaled(config.max_ocr_pages),
+        images=scaled(config.max_images),
+        html_bytes=scaled(config.max_html_bytes),
+        pdf_bytes=scaled(config.max_pdf_bytes),
+        image_bytes=scaled(config.max_image_bytes),
+        render_ms=scaled(config.max_render_ms),
+    )
+
+
+@dataclass
+class _FrontierItem:
+    url: str
+    anchor: str
+    kind: str
+    priority: str
+    score: float
+
+
+@dataclass
+class _RunBudget:
+    max_bytes: int | None = None
+    max_browser_minutes: int | None = None
+    bytes_used: int = 0
+    browser_ms: int = 0
+    exhausted: bool = False
+
+
+def _response_size(response: PageResponse) -> int:
+    actual = len(response.body.encode("utf-8"))
+    header_size = 0
+    for key, value in response.headers.items():
+        if key.lower() == "content-length":
+            try:
+                header_size = int(str(value).strip())
+            except ValueError:
+                header_size = 0
+            break
+    return max(actual, header_size)
+
+
+def _is_menu_link(url: str, anchor: str, priority: str) -> bool:
+    if priority == "P2":
+        return True
+    path = unquote(urlsplit(url).path)
+    return _has_term(f"{path} {anchor}", MENU_TERMS)
+
+
+def _page_has_steak_item(
+    html: str, url: str, anchor: str, page_context: str
+) -> bool:
+    """Detect menu-steak evidence during a crawl (conservative, menu pages only)."""
+    path = unquote(urlsplit(url).path)
+    page_hay = f"{path} {anchor} {page_context}"
+    if not _has_term(page_hay, MENU_TERMS):
+        return False
+    tree = LexborHTMLParser(html)
+    body = tree.body or tree.root
+    if body is None:
+        return False
+    text = body.text(separator="\n", strip=True) or ""
+    for raw_line in text.splitlines():
+        line = _clean_text(raw_line)
+        if not line or not has_steak_subject(line):
+            continue
+        if re.search(r"\$\s?\d", line) or len(line) <= 80:
+            return True
+    return False
+
+
+def _is_soft_404(html: str) -> bool:
+    lowered = html.lower()
+    return bool(
+        re.search(
+            r"<title[^>]*>[^<]*(?:404|page\s+not\s+found|not\s+found)[^<]*</title>",
+            lowered,
+        )
+        or re.search(
+            r"<h1[^>]*>[^<]*(?:404|page\s+not\s+found|not\s+found)[^<]*</h1>",
+            lowered,
+        )
+    )
+
+
+def _pdf_ocr_page_count(body: str) -> int:
+    """Approximate scanned-page count for PDFs; text-layer pages are free."""
+    data = body.encode("utf-8", errors="ignore")
+    if b"%PDF" not in data[:2048]:
+        return 0
+    if re.search(rb"\b(?:Tj|TJ)\b", data):
+        return 0
+    pages = len(re.findall(rb"/Type\s*/Page(?!s)", data))
+    if pages == 0:
+        counts = [int(value) for value in re.findall(rb"/Count\s+(\d+)", data)]
+        pages = max(counts) if counts else 1
+    return max(1, pages)
+
+
+def _unique_menu_labels(links: list[MenuLink]) -> list[MenuLink]:
+    used: set[str] = set()
+    result: list[MenuLink] = []
+    for link in links:
+        label = link.label
+        if label in used:
+            number = 2
+            while True:
+                suffix = f" ({number})"
+                candidate = f"{label[: 40 - len(suffix)]}{suffix}"
+                if candidate not in used:
+                    label = candidate
+                    break
+                number += 1
+        used.add(label)
+        result.append(link if label == link.label else link.model_copy(update={"label": label}))
+    return result
+
+
+def _hours_item_haystack(item: _FrontierItem) -> str:
+    return f"{unquote(urlsplit(item.url).path)} {item.anchor}"
+
+
+def _is_hours_item(item: _FrontierItem) -> bool:
+    return item.kind == "page" and (
+        item.priority == "P0"
+        or _has_term(_hours_item_haystack(item), HOURS_TERMS)
+    )
+
+
+def _pop_hours_candidate(
+    pending_items: list[_FrontierItem],
+    queue: list[tuple[float, str, int, _FrontierItem]],
+) -> _FrontierItem | None:
+    for index, item in enumerate(pending_items):
+        if _is_hours_item(item):
+            return pending_items.pop(index)
+    for index, entry in enumerate(queue):
+        item = entry[3]
+        if _is_hours_item(item):
+            queue.pop(index)
+            heapq.heapify(queue)
+            return item
+    return None
 
 
 def _crawl_venue(
@@ -536,11 +1154,15 @@ def _crawl_venue(
     as_of: date,
     limiter: DomainDelay,
     robots: RobotsPolicy,
+    run_budget: _RunBudget | None = None,
 ) -> Venue:
     homepage = venue.website
     assert homepage is not None  # active Venues always originate with a website
     scratch_dir = config.scratch_root / venue.id
     scratch_dir.mkdir(parents=True, exist_ok=True)
+    visit_started = time.perf_counter()
+    run_budget = run_budget or _RunBudget()
+    caps = _venue_caps(config, resume=bool(venue.pending_links))
     try:
         if not robots.allowed(homepage):
             return _record_failure(
@@ -599,101 +1221,465 @@ def _crawl_venue(
             )
 
         pages: list[dict] = []
-        _record_page(
-            scratch_dir,
-            pages,
-            url=homepage,
-            label="Home",
-            response=home_response,
-        )
+        assets: list[dict] = []
+        stats_html = 0
+        stats_pdfs = 0
+        stats_ocr_pages = 0
+        stats_images = 0
+        caps_hit: list[str] = []
 
-        queue: list[tuple[float, str, str]] = []
-        visited = {homepage}
-        # A truncated visit resumes from its pending links first, with a raised
-        # per-Venue cap (SPEC §6.1.2).
-        pending_links = list(venue.pending_links)
-        max_pages = config.max_html_pages
-        if pending_links:
-            max_pages = max(
-                max_pages,
-                int(config.max_html_pages * TRUNCATED_RESUME_CAP_FACTOR),
-            )
-            for pending in pending_links:
-                visited.add(pending.url)
-        for link_url, anchor, score in _extract_links(
-            home_response.body, homepage
-        ):
-            if link_url not in visited:
-                heapq.heappush(queue, (-score, link_url, anchor))
-                visited.add(link_url)
+        def add_cap(name: str) -> None:
+            if name not in caps_hit:
+                caps_hit.append(name)
 
-        partial_block = False
-        while (pending_links or queue) and len(pages) < max_pages:
-            if pending_links:
-                pending = pending_links.pop(0)
-                link_url = pending.url
-                anchor = ""
-                link_score = pending.score
-                link_kind = pending.kind
-            else:
-                neg_score, link_url, anchor = heapq.heappop(queue)
-                link_score = round(-neg_score, 2)
-                link_kind = "page"
-            if not robots.allowed(link_url):
-                if link_score > HIGH_PRIORITY_LINK_SCORE:
-                    partial_block = True
-                continue
-            try:
-                response = _fetch_page(
-                    config,
-                    transport,
-                    link_url,
-                    refresh=refresh,
-                    as_of=as_of,
-                    limiter=limiter,
+        menu_links: dict[str, MenuLink] = {link.url: link for link in venue.menu_urls}
+        pdf_links: dict[str, MenuLink] = {link.url: link for link in venue.pdf_menu_urls}
+        link_failures: dict[str, int] = dict(venue.link_failures)
+        resuming = bool(venue.pending_links)
+        previously_inspected = {
+            key
+            for key in venue.content_hashes
+            if key != "homepage"
+        }
+
+        def mark_link_failed(item: _FrontierItem, *, status: int | None) -> None:
+            url = item.url
+            tracked = (
+                url in menu_links
+                or url in pdf_links
+                or item.kind == "pdf"
+                or (
+                    item.kind == "page"
+                    and _is_menu_link(url, item.anchor, item.priority)
                 )
-            except OfflineNetworkError:
-                raise
-            except Exception:
-                continue
-            if not 200 <= response.status < 300:
-                continue
+            )
+            if not tracked:
+                return
+            failures = link_failures.get(url, 0) + 1
+            link_failures[url] = failures
+            target = pdf_links if (item.kind == "pdf" or url in pdf_links) else menu_links
+            existing = target.get(url)
+            label = (
+                existing.label
+                if existing is not None
+                else derive_label(item.anchor, url, default="Menu")
+            )
+            target[url] = MenuLink(
+                url=url,
+                label=label,
+                has_steak=existing.has_steak if existing is not None else False,
+                http_status=status,
+                last_verified_at=(
+                    existing.last_verified_at if existing is not None else as_of
+                ),
+            )
+            if failures >= 2:
+                # Keep the count as a dropped-link marker so re-discovering
+                # the dead URL does not resurrect it until a fetch succeeds.
+                target.pop(url, None)
+
+        def mark_link_success(
+            item: _FrontierItem, response: PageResponse, *, has_steak: bool = False
+        ) -> None:
+            url = item.url
+            link_failures.pop(url, None)
+            if item.kind == "pdf" or url in pdf_links:
+                existing = pdf_links.get(url)
+                label = derive_label(
+                    item.anchor, url, existing.label if existing else "Menu"
+                )
+                pdf_links[url] = MenuLink(
+                    url=url,
+                    label=label,
+                    has_steak=existing.has_steak if existing else False,
+                    http_status=response.status,
+                    last_verified_at=as_of,
+                )
+                return
+            if item.kind == "page" and (
+                url in menu_links
+                or _is_menu_link(url, item.anchor, item.priority)
+            ):
+                existing = menu_links.get(url)
+                label = derive_label(
+                    item.anchor, url, existing.label if existing else "Menu"
+                )
+                menu_links[url] = MenuLink(
+                    url=url,
+                    label=label,
+                    has_steak=has_steak,
+                    http_status=response.status,
+                    last_verified_at=as_of,
+                )
+
+        queue: list[tuple[float, str, int, _FrontierItem]] = []
+        counter = [0]
+
+        def push_item(item: _FrontierItem) -> None:
+            heapq.heappush(
+                queue, (-item.score, item.url, counter[0], item)
+            )
+            counter[0] += 1
+
+        visited: set[str] = {homepage}
+        pending_items: list[_FrontierItem] = []
+        remaining_items: list[_FrontierItem] = []
+        partial_block = False
+        steak_night_found = False
+        general_found = False
+        stopped_by_cap = False
+        hours_captured = False
+        home_capped = False
+        home_size = _response_size(home_response)
+
+        if home_size > caps.html_bytes:
+            add_cap("html_bytes")
+            home_capped = True
+        elif (
+            run_budget.max_bytes is not None
+            and run_budget.bytes_used + home_size > run_budget.max_bytes
+        ):
+            add_cap("bytes")
+            run_budget.exhausted = True
+            home_capped = True
+
+        if not home_capped:
             _record_page(
                 scratch_dir,
                 pages,
-                url=link_url,
-                label=derive_label(anchor, link_url),
-                response=response,
+                url=homepage,
+                label="Home",
+                response=home_response,
             )
-            for next_url, next_anchor, next_score in _extract_links(
-                response.body, link_url
-            ):
-                if next_url not in visited:
-                    heapq.heappush(queue, (-next_score, next_url, next_anchor))
-                    visited.add(next_url)
+            stats_html += 1
+            run_budget.bytes_used += home_size
 
-        truncated = bool(pending_links or queue)
+            home_specials = extract_specials_from_html(
+                home_response.body,
+                source_url=homepage,
+                source_label="Home",
+                source_kind="static_html",
+                verified_at=as_of,
+            )
+            if home_specials:
+                steak_night_found = True
+            elif _page_has_steak_item(home_response.body, homepage, "", "Home"):
+                general_found = True
+
+            # Resume from saved pending links first (SPEC ?6.1.2).
+            for pending_link in venue.pending_links:
+                if pending_link.url == homepage:
+                    continue
+                kind = (
+                    pending_link.kind
+                    if pending_link.kind in {"page", "pdf", "image"}
+                    else link_kind(pending_link.url)
+                )
+                if kind not in {"page", "pdf", "image"}:
+                    kind = "page"
+                score = float(pending_link.score)
+                if score <= 0:
+                    score = _score_link(pending_link.url, "")
+                pending_items.append(
+                    _FrontierItem(
+                        url=pending_link.url,
+                        anchor="",
+                        kind=kind,
+                        priority=priority_for_score(score),
+                        score=score,
+                    )
+                )
+                visited.add(pending_link.url)
+
+            for link_url, link_anchor, link_score in _extract_links(
+                home_response.body, homepage, page_context="Home"
+            ):
+                if resuming and link_url in previously_inspected:
+                    continue
+                if link_url not in visited:
+                    visited.add(link_url)
+                    push_item(
+                        _FrontierItem(
+                            url=link_url,
+                            anchor=link_anchor,
+                            kind=link_kind(link_url),
+                            priority=priority_for_score(link_score),
+                            score=link_score,
+                        )
+                    )
+
+            # Existing menu/PDF links are re-checked on every visit (SPEC ?7.4).
+            for stored_link in list(menu_links.values()) + list(pdf_links.values()):
+                stored_url = stored_link.url
+                if stored_url in visited:
+                    continue
+                if resuming and stored_url in previously_inspected:
+                    continue
+                kind = "pdf" if stored_url in pdf_links else link_kind(stored_url)
+                if kind not in {"page", "pdf", "image"}:
+                    kind = "page"
+                computed = _score_link(stored_url, stored_link.label)
+                score = max(computed, PRIORITY_SCORES["P2"])
+                visited.add(stored_url)
+                push_item(
+                    _FrontierItem(
+                        url=stored_url,
+                        anchor=stored_link.label,
+                        kind=kind,
+                        priority=priority_for_score(score),
+                        score=score,
+                    )
+                )
+
+            while True:
+                if steak_night_found:
+                    if hours_captured:
+                        break
+                    hours_item = _pop_hours_candidate(pending_items, queue)
+                    if hours_item is None:
+                        break
+                    item = hours_item
+                elif pending_items:
+                    item = pending_items.pop(0)
+                elif queue:
+                    item = heapq.heappop(queue)[3]
+                else:
+                    break
+
+                cap_name: str | None = None
+                if item.kind == "page" and stats_html >= caps.html:
+                    cap_name = "html_pages"
+                elif item.kind == "pdf" and stats_pdfs >= caps.pdfs:
+                    cap_name = "pdfs"
+                elif item.kind == "image" and stats_images >= caps.images:
+                    cap_name = "images"
+                if (
+                    cap_name is None
+                    and (time.perf_counter() - visit_started) * 1000
+                    >= caps.render_ms
+                ):
+                    cap_name = "render_ms"
+                if (
+                    cap_name is None
+                    and run_budget.max_browser_minutes is not None
+                    and run_budget.browser_ms
+                    >= run_budget.max_browser_minutes * 60_000
+                ):
+                    cap_name = "browser_minutes"
+                    run_budget.exhausted = True
+                if (
+                    cap_name is None
+                    and run_budget.max_bytes is not None
+                    and run_budget.bytes_used >= run_budget.max_bytes
+                ):
+                    cap_name = "bytes"
+                    run_budget.exhausted = True
+                if cap_name is not None:
+                    if steak_night_found:
+                        # Finding steak_night ends the visit; the hours capture is
+                        # best-effort within the remaining budget (SPEC ?6.1.2).
+                        break
+                    add_cap(cap_name)
+                    remaining_items.append(item)
+                    stopped_by_cap = True
+                    break
+
+                if not robots.allowed(item.url):
+                    if (
+                        item.priority in {"P0", "P1", "P2"}
+                        or item.score >= HIGH_PRIORITY_LINK_SCORE
+                    ):
+                        partial_block = True
+                    continue
+
+                try:
+                    response = _fetch_page(
+                        config,
+                        transport,
+                        item.url,
+                        refresh=refresh,
+                        as_of=as_of,
+                        limiter=limiter,
+                    )
+                except OfflineNetworkError:
+                    raise
+                except Exception:
+                    mark_link_failed(item, status=None)
+                    continue
+
+                if not 200 <= response.status < 300:
+                    mark_link_failed(item, status=response.status)
+                    continue
+
+                if item.kind == "page" and _is_soft_404(response.body):
+                    mark_link_failed(item, status=404)
+                    continue
+
+                size = _response_size(response)
+                size_cap_name: str | None = None
+                size_limit = (
+                    caps.html_bytes
+                    if item.kind == "page"
+                    else caps.pdf_bytes
+                    if item.kind == "pdf"
+                    else caps.image_bytes
+                )
+                if size > size_limit:
+                    size_cap_name = (
+                        "html_bytes"
+                        if item.kind == "page"
+                        else "pdf_bytes"
+                        if item.kind == "pdf"
+                        else "image_bytes"
+                    )
+                if size_cap_name is not None:
+                    if steak_night_found:
+                        break
+                    add_cap(size_cap_name)
+                    remaining_items.append(item)
+                    stopped_by_cap = True
+                    break
+                if (
+                    run_budget.max_bytes is not None
+                    and run_budget.bytes_used + size > run_budget.max_bytes
+                ):
+                    if steak_night_found:
+                        break
+                    add_cap("bytes")
+                    run_budget.exhausted = True
+                    remaining_items.append(item)
+                    stopped_by_cap = True
+                    break
+                run_budget.bytes_used += size
+
+                if item.kind == "page":
+                    stats_html += 1
+                    label = derive_label(item.anchor, item.url)
+                    if item.url != homepage and _is_hours_item(item):
+                        hours_captured = True
+                    _record_page(
+                        scratch_dir,
+                        pages,
+                        url=item.url,
+                        label=label,
+                        response=response,
+                    )
+                    page_specials = extract_specials_from_html(
+                        response.body,
+                        source_url=item.url,
+                        source_label=label,
+                        source_kind="static_html",
+                        verified_at=as_of,
+                    )
+                    page_general = False
+                    if page_specials:
+                        steak_night_found = True
+                    else:
+                        page_general = _page_has_steak_item(
+                            response.body, item.url, item.anchor, f"{label} {item.anchor}"
+                        )
+                        if page_general:
+                            general_found = True
+                    mark_link_success(item, response, has_steak=page_general)
+                    for link_url, link_anchor, link_score in _extract_links(
+                        response.body, item.url, page_context=label
+                    ):
+                        if resuming and link_url in previously_inspected:
+                            continue
+                        if link_url not in visited:
+                            visited.add(link_url)
+                            push_item(
+                                _FrontierItem(
+                                    url=link_url,
+                                    anchor=link_anchor,
+                                    kind=link_kind(link_url),
+                                    priority=priority_for_score(link_score),
+                                    score=link_score,
+                                )
+                            )
+                elif item.kind == "pdf":
+                    stats_pdfs += 1
+                    assets.append(
+                        {
+                            "url": item.url,
+                            "kind": "pdf",
+                            "http_status": response.status,
+                            "sha256": hashlib.sha256(
+                                response.body.encode("utf-8")
+                            ).hexdigest(),
+                            "label": derive_label(item.anchor, item.url, "Menu"),
+                        }
+                    )
+                    mark_link_success(item, response)
+                    ocr_need = _pdf_ocr_page_count(response.body)
+                    remaining_ocr = caps.ocr_pages - stats_ocr_pages
+                    if ocr_need > remaining_ocr:
+                        stats_ocr_pages = caps.ocr_pages
+                        if not steak_night_found:
+                            add_cap("ocr_pages")
+                            remaining_items.append(item)
+                            stopped_by_cap = True
+                            break
+                    else:
+                        stats_ocr_pages += ocr_need
+                else:
+                    stats_images += 1
+                    assets.append(
+                        {
+                            "url": item.url,
+                            "kind": "image",
+                            "http_status": response.status,
+                            "sha256": hashlib.sha256(
+                                response.body.encode("utf-8")
+                            ).hexdigest(),
+                            "label": derive_label(item.anchor, item.url, "Menu"),
+                        }
+                    )
+
         index_path = config.crawl_cache_dir / f"{venue.id}.json"
         index_path.parent.mkdir(parents=True, exist_ok=True)
+        index_payload: dict = {
+            "venue_id": venue.id,
+            "as_of": as_of.isoformat(),
+            "pages": [
+                {key: value for key, value in page.items() if key != "body"}
+                for page in pages
+            ],
+        }
+        if assets:
+            index_payload["assets"] = assets
         index_path.write_text(
-            json.dumps(
-                {
-                    "venue_id": venue.id,
-                    "as_of": as_of.isoformat(),
-                    "pages": [
-                        {key: value for key, value in page.items() if key != "body"}
-                        for page in pages
-                    ],
-                },
-                separators=(",", ":"),
-            ),
+            json.dumps(index_payload, separators=(",", ":")),
             encoding="utf-8",
         )
 
-        content_hashes: dict[str, str] = {}
+        content_hashes: dict[str, str] = (
+            dict(venue.content_hashes) if resuming else {}
+        )
         for index, page in enumerate(pages):
             key = "homepage" if index == 0 else page["url"]
             content_hashes[key] = f"sha256:{page['sha256']}"
+        for asset in assets:
+            content_hashes[asset["url"]] = f"sha256:{asset['sha256']}"
+
+        if home_capped:
+            truncated = True
+            pending_candidates = [
+                _FrontierItem(
+                    url=homepage,
+                    anchor="",
+                    kind="page",
+                    priority="P0",
+                    score=PRIORITY_SCORES["P0"],
+                )
+            ]
+        else:
+            pending_candidates = (
+                pending_items
+                + remaining_items
+                + [entry[3] for entry in queue]
+            )
+            truncated = bool(pending_candidates) and stopped_by_cap
 
         quality_flags = [
             flag
@@ -708,6 +1694,8 @@ def _crawl_venue(
         evidence_status = venue.evidence_status
         if evidence_status in {EvidenceStatus.BLOCKED, EvidenceStatus.ERROR}:
             evidence_status = EvidenceStatus.UNKNOWN
+        if truncated and evidence_status == EvidenceStatus.NO_STEAK:
+            evidence_status = EvidenceStatus.UNKNOWN
 
         if truncated:
             attempts = (
@@ -718,6 +1706,23 @@ def _crawl_venue(
         else:
             attempts = 1
 
+        if truncated:
+            pending_links = _pending_from_candidates(pending_candidates)
+            crawl_result = CrawlResult.TRUNCATED
+        elif steak_night_found or general_found:
+            pending_links = []
+            crawl_result = CrawlResult.FOUND
+        else:
+            pending_links = []
+            crawl_result = CrawlResult.COMPLETE
+
+        unique_menu_links = _unique_menu_labels(
+            sorted(menu_links.values(), key=lambda link: not link.has_steak)
+        )
+        unique_pdf_links = _unique_menu_labels(
+            sorted(pdf_links.values(), key=lambda link: not link.has_steak)
+        )
+
         common_updates: dict = {
             "last_checked_at": as_of,
             "attempts": attempts,
@@ -726,48 +1731,46 @@ def _crawl_venue(
             "blocked_reason": None,
             "http_status": home_response.status,
             "content_hashes": content_hashes,
-            "crawl_stats": CrawlStats(html=len(pages), render_ms=0),
+            "crawl_stats": CrawlStats(
+                html=stats_html,
+                pdfs=stats_pdfs,
+                ocr_pages=stats_ocr_pages,
+                images=stats_images,
+                render_ms=0,
+            ),
             "quality_flags": quality_flags,
+            "crawl_result": crawl_result,
+            "caps_hit": caps_hit,
+            "pending_links": pending_links,
+            "menu_urls": unique_menu_links,
+            "pdf_menu_urls": unique_pdf_links,
+            "link_failures": link_failures,
         }
-
-        if truncated:
-            pending = [
-                PendingLink(
-                    url=pending_link.url,
-                    kind=pending_link.kind,
-                    score=round(pending_link.score, 2),
-                )
-                for pending_link in pending_links
-            ]
-            for neg_score, link_url, _anchor in sorted(queue):
-                pending.append(
-                    PendingLink(
-                        url=link_url,
-                        kind="page",
-                        score=round(-neg_score, 2),
-                    )
-                )
-            pending.sort(key=lambda item: item.score, reverse=True)
-            common_updates.update(
-                {
-                    "crawl_result": CrawlResult.TRUNCATED,
-                    "caps_hit": ["html_pages"],
-                    "pending_links": pending[:10],
-                }
-            )
-        else:
-            common_updates.update(
-                {
-                    "crawl_result": CrawlResult.COMPLETE,
-                    "caps_hit": [],
-                    "pending_links": [],
-                }
-            )
 
         updated = venue.model_copy(update=common_updates)
         return with_schedule(updated, as_of)
     finally:
         _cleanup_scratch(scratch_dir)
+
+
+def _pending_from_candidates(candidates: list[_FrontierItem]) -> list[PendingLink]:
+    seen: set[tuple[str, str]] = set()
+    pending: list[PendingLink] = []
+    for item in sorted(candidates, key=lambda value: (-value.score, value.url)):
+        key = (item.url, item.kind)
+        if key in seen:
+            continue
+        seen.add(key)
+        pending.append(
+            PendingLink(
+                url=item.url,
+                kind=item.kind,
+                score=round(item.score, 2),
+            )
+        )
+        if len(pending) >= 10:
+            break
+    return pending
 
 
 def _read_plan_queue(config: Config) -> list[str]:
@@ -794,7 +1797,6 @@ def crawl(
     max_browser_minutes: int | None = None,
     max_bytes: int | None = None,
 ) -> int:
-    # Browser/byte budgets are applied in later milestones; record the limits.
     started_at = time.perf_counter()
     budget = {
         "max_venues": max_venues,
@@ -803,6 +1805,10 @@ def crawl(
     }
     if max_venues is not None and max_venues < 0:
         raise SteakScoutError("--max-venues must be non-negative")
+    if max_bytes is not None and max_bytes < 0:
+        raise SteakScoutError("--max-bytes must be non-negative")
+    if max_browser_minutes is not None and max_browser_minutes < 0:
+        raise SteakScoutError("--max-browser-minutes must be non-negative")
     venue_ids = _read_plan_queue(config)
     venues = read_venues(config)
     targets = [
@@ -828,8 +1834,15 @@ def crawl(
     transport = FixtureTransport(config) if offline else HttpTransport(config)
     limiter = DomainDelay(config.min_domain_delay_seconds)
     robots = RobotsPolicy(transport, config, limiter=limiter)
+    run_budget = _RunBudget(
+        max_bytes=max_bytes,
+        max_browser_minutes=max_browser_minutes,
+    )
+    crawled = 0
     try:
         for venue in targets:
+            if run_budget.exhausted:
+                break
             updated = _crawl_venue(
                 config,
                 venue,
@@ -838,8 +1851,10 @@ def crawl(
                 as_of=as_of,
                 limiter=limiter,
                 robots=robots,
+                run_budget=run_budget,
             )
             venues[venue.id] = updated
+            crawled += 1
         write_venues(config, venues.values())
     finally:
         if isinstance(transport, HttpTransport):
@@ -849,6 +1864,10 @@ def crawl(
         as_of=as_of,
         stage="crawl",
         duration_ms=(time.perf_counter() - started_at) * 1000,
-        budget=budget,
+        budget={
+            **budget,
+            "bytes": run_budget.bytes_used,
+            "browser_minutes": round(run_budget.browser_ms / 60_000, 3),
+        },
     )
-    return len(targets)
+    return crawled

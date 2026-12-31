@@ -128,7 +128,7 @@ def _budget_usage(checked_today: Iterable[Venue]) -> dict[str, Any]:
         "ocr_pages": sum(venue.crawl_stats.ocr_pages for venue in venues),
         "images": sum(venue.crawl_stats.images for venue in venues),
         "render_ms": sum(venue.crawl_stats.render_ms for venue in venues),
-        # Browser and raw-byte caps are enforced in a later milestone.
+        # Filled in by the crawl stage; later stages preserve the recorded use.
         "browser_minutes": 0.0,
         "bytes": 0,
     }
@@ -169,6 +169,9 @@ def update_run_record(
         "max_bytes": previous_budget.get("max_bytes"),
         **_budget_usage(checked_today),
     }
+    for usage_key in ("browser_minutes", "bytes"):
+        if usage_key in previous_budget:
+            merged_budget[usage_key] = previous_budget[usage_key]
     if budget:
         for key, value in budget.items():
             if value is not None:

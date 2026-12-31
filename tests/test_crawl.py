@@ -38,7 +38,7 @@ def test_crawl_fetches_fixture_pages_and_records_state(
     venue = _state_records(workspace)[0]
     assert venue["last_checked_at"] == "2026-12-21"
     assert venue["attempts"] == 1
-    assert venue["crawl_result"] == "complete"
+    assert venue["crawl_result"] == "found"
     assert venue["crawl_stats"]["html"] == 2
     assert venue["content_hashes"]["homepage"].startswith("sha256:")
 
