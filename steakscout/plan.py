@@ -19,6 +19,8 @@ def plan_venues(
 ) -> list[str]:
     """Select Venues due for a crawl visit and write the local crawl queue."""
     started_at = time.perf_counter()
+    if max_venues is not None and max_venues < 0:
+        raise SteakScoutError("--max-venues must be non-negative")
     active_states = {
         PublicationState.DRAFT,
         PublicationState.IN_REVIEW,
@@ -31,6 +33,8 @@ def plan_venues(
     for venue in read_venues(config).values():
         if venue.publication_state not in active_states:
             continue
+        if venue.check_tier.upper() == "T0":
+            continue
         if tier_filter is not None and venue.check_tier.upper() not in tier_filter:
             continue
         if venue.next_check_at is not None and venue.next_check_at > as_of:
@@ -39,8 +43,6 @@ def plan_venues(
 
     selected.sort(key=lambda venue: (venue.next_check_at or date.min, venue.id))
     if max_venues is not None:
-        if max_venues < 0:
-            raise SteakScoutError("--max-venues must be non-negative")
         selected = selected[:max_venues]
 
     venue_ids = [venue.id for venue in selected]

@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import time
-from datetime import date, timedelta
+from datetime import date
 
-from .config import Config, TIER_INTERVAL_DAYS
-from .models import EvidenceStatus, PublicationState
+from .config import Config
+from .models import CrawlResult, EvidenceStatus, PublicationState
+from .schedule import with_schedule
 from .state import read_venues, update_run_record, write_venues
 
 
@@ -19,41 +20,28 @@ def derive(config: Config, *, as_of: date) -> int:
         }:
             continue
 
-        evidence = venue.evidence_status
-        if evidence == EvidenceStatus.STEAK_NIGHT:
-            tier = "T3"
-            publication_state = PublicationState.PUBLISHED
-        elif evidence == EvidenceStatus.STEAK_GENERAL:
-            tier = "T4"
-            publication_state = PublicationState.PUBLISHED
-        elif evidence == EvidenceStatus.NO_STEAK:
-            tier = "T5"
-            publication_state = (
-                PublicationState.UNPUBLISHED
-                if venue.publication_state == PublicationState.PUBLISHED
-                else PublicationState.DRAFT
-            )
-        elif evidence in {EvidenceStatus.BLOCKED, EvidenceStatus.ERROR}:
-            # Skeleton keeps blocked/errored venues in place for the retry backoff
-            # policy that lands with the tier scheduler.
+        if venue.crawl_result in {
+            CrawlResult.BLOCKED,
+            CrawlResult.ERROR,
+            CrawlResult.TRUNCATED,
+        }:
+            # Blocked/errored/truncated re-checks schedule a retry but never
+            # unpublish a live Venue by themselves (SPEC §8.1.1–8.1.2).
+            venues[venue.id] = with_schedule(venue, as_of)
             continue
-        else:
-            tier = "T1"
-            publication_state = (
-                PublicationState.UNPUBLISHED
-                if venue.publication_state == PublicationState.PUBLISHED
-                else PublicationState.DRAFT
-            )
 
-        interval = TIER_INTERVAL_DAYS.get(tier, 0)
-        next_check_at = as_of + timedelta(days=interval) if interval else as_of
-        venues[venue.id] = venue.model_copy(
-            update={
-                "publication_state": publication_state,
-                "check_tier": tier,
-                "next_check_at": next_check_at,
-            }
+        evidence = venue.evidence_status
+        if evidence in {EvidenceStatus.STEAK_NIGHT, EvidenceStatus.STEAK_GENERAL}:
+            publication_state = PublicationState.PUBLISHED
+        elif venue.publication_state == PublicationState.PUBLISHED:
+            publication_state = PublicationState.UNPUBLISHED
+        else:
+            publication_state = PublicationState.DRAFT
+
+        updated = venue.model_copy(
+            update={"publication_state": publication_state}
         )
+        venues[venue.id] = with_schedule(updated, as_of)
 
     write_venues(config, venues.values())
     update_run_record(

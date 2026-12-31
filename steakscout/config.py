@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -31,12 +32,24 @@ STATE_BBOXES: dict[str, tuple[float, float, float, float]] = {
     "NT": (-26.0, 129.0, -10.9, 138.0),
 }
 
-# Tier re-check cadence in days (skeleton subset; scheduling is refined in #7).
+# Tier re-check cadence in days (SPEC §8.3): T1/T5 park 6–12 months (180 d),
+# T2 escalates immediately, T3 is weekly and T4 monthly. Used by schedule.py.
 TIER_INTERVAL_DAYS: dict[str, int] = {
+    "T1": 180,
+    "T2": 0,
     "T3": 7,
     "T4": 30,
     "T5": 180,
 }
+# Blocked/error backoff waits in days after each failed attempt (SPEC §8.1.1,
+# §8.3: 1 d → 7 d → 30 d, then park). Used by schedule.backoff_days.
+BLOCKED_BACKOFF_DAYS: tuple[int, ...] = (1, 7, 30)
+# Park duration in days after backoff is exhausted (SPEC §8.3: 6–12 months);
+# used for parked blocked/error venues and second consecutive truncations.
+PARK_AFTER_FAILURES_DAYS = 180
+# Minimum per-domain request delay in seconds (SPEC §6.1, issue #7: >= 1 s,
+# shared across every Venue on the same domain). Used by crawl.DomainDelay.
+MIN_DOMAIN_DELAY_SECONDS = 1.0
 
 
 @dataclass(frozen=True)
@@ -114,6 +127,7 @@ class Config:
     trial_bbox: Bbox = Bbox(*TRIAL_BBOX)
     user_agent: str = USER_AGENT
     max_html_pages: int = 8
+    min_domain_delay_seconds: float = MIN_DOMAIN_DELAY_SECONDS
 
     @classmethod
     def for_workspace(cls, root: Path | str = ".") -> "Config":
@@ -177,6 +191,15 @@ class Config:
     @property
     def http_cache_dir(self) -> Path:
         return self.cache_dir / "http"
+
+    @property
+    def scratch_root(self) -> Path:
+        # SPEC §6.1.1: per-Venue scratch lives under $RUNNER_TEMP/sn/<venue-id>;
+        # locally fall back to .cache/scratch/<venue-id>.
+        runner_temp = os.environ.get("RUNNER_TEMP")
+        if runner_temp:
+            return Path(runner_temp) / "sn"
+        return self.cache_dir / "scratch"
 
     @property
     def crawl_cache_dir(self) -> Path:
