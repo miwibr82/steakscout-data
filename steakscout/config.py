@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -31,12 +32,17 @@ STATE_BBOXES: dict[str, tuple[float, float, float, float]] = {
     "NT": (-26.0, 129.0, -10.9, 138.0),
 }
 
-# Tier re-check cadence in days (skeleton subset; scheduling is refined in #7).
+# Tier re-check cadence in days (SPEC §8.3). T2 escalates immediately.
 TIER_INTERVAL_DAYS: dict[str, int] = {
+    "T1": 180,
+    "T2": 0,
     "T3": 7,
     "T4": 30,
     "T5": 180,
 }
+BLOCKED_BACKOFF_DAYS: tuple[int, ...] = (1, 7, 30)
+PARK_AFTER_FAILURES_DAYS = 180
+MIN_DOMAIN_DELAY_SECONDS = 1.0
 
 
 @dataclass(frozen=True)
@@ -114,6 +120,7 @@ class Config:
     trial_bbox: Bbox = Bbox(*TRIAL_BBOX)
     user_agent: str = USER_AGENT
     max_html_pages: int = 8
+    min_domain_delay_seconds: float = MIN_DOMAIN_DELAY_SECONDS
 
     @classmethod
     def for_workspace(cls, root: Path | str = ".") -> "Config":
@@ -177,6 +184,13 @@ class Config:
     @property
     def http_cache_dir(self) -> Path:
         return self.cache_dir / "http"
+
+    @property
+    def scratch_root(self) -> Path:
+        runner_temp = os.environ.get("RUNNER_TEMP")
+        if runner_temp:
+            return Path(runner_temp) / "sn"
+        return self.cache_dir / "scratch"
 
     @property
     def crawl_cache_dir(self) -> Path:
