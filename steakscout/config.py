@@ -143,6 +143,11 @@ class Config:
     max_html_bytes: int = 3 * 1024 * 1024
     max_pdf_bytes: int = 15 * 1024 * 1024
     max_image_bytes: int = 12 * 1024 * 1024
+    # PDF/image assets (SPEC §6.1; issue #10): text layers are free up to 30
+    # pages per PDF; OCR is bounded per Venue and per subprocess.
+    max_pdf_pages: int = 30
+    ocr_timeout_seconds: float = 20.0
+    tesseract_command: str = "tesseract"
     # Per-visit wall-clock cap (caps/resume); distinct from the per-page
     # browser navigation timeout below.
     max_render_ms: int = 20_000
@@ -220,6 +225,10 @@ class Config:
     @property
     def render_cache_dir(self) -> Path:
         return self.cache_dir / "render"
+
+    @property
+    def asset_cache_dir(self) -> Path:
+        return self.cache_dir / "assets"
 
     @property
     def render_fixture(self) -> Path:

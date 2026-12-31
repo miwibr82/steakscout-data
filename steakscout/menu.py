@@ -322,17 +322,26 @@ def special_identity_key(special: Special) -> tuple:
     )
 
 
-def extract_specials_from_html(
-    html: str,
+def _text_lines(text: str) -> list[str]:
+    return [
+        re.sub(r"\s+", " ", line).strip()
+        for line in text.splitlines()
+        if line.strip()
+    ]
+
+
+def _extract_specials_from_lines(
+    lines: list[str],
     *,
     source_url: str,
     source_label: str,
     source_kind: SourceKind,
     verified_at: date,
+    page_number: int | None = None,
 ) -> list[Special]:
     specials: list[Special] = []
     seen: set[tuple] = set()
-    for sentence in _sentences(_html_lines(html)):
+    for sentence in _sentences(lines):
         days = parse_weekdays(sentence)
         if not days:
             continue
@@ -354,6 +363,7 @@ def extract_specials_from_html(
             deal=deal[:200],
             source_url=source_url,
             source_label=label,
+            page_number=page_number,
             source_kind=source_kind,
             evidence=sentence[:200],
             last_verified_at=verified_at,
@@ -364,3 +374,39 @@ def extract_specials_from_html(
         seen.add(key)
         specials.append(special)
     return specials
+
+
+def extract_specials_from_html(
+    html: str,
+    *,
+    source_url: str,
+    source_label: str,
+    source_kind: SourceKind,
+    verified_at: date,
+) -> list[Special]:
+    return _extract_specials_from_lines(
+        _html_lines(html),
+        source_url=source_url,
+        source_label=source_label,
+        source_kind=source_kind,
+        verified_at=verified_at,
+    )
+
+
+def extract_specials_from_text(
+    text: str,
+    *,
+    source_url: str,
+    source_label: str,
+    source_kind: SourceKind,
+    verified_at: date,
+    page_number: int | None = None,
+) -> list[Special]:
+    return _extract_specials_from_lines(
+        _text_lines(text),
+        source_url=source_url,
+        source_label=source_label,
+        source_kind=source_kind,
+        verified_at=verified_at,
+        page_number=page_number,
+    )

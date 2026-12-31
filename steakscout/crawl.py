@@ -16,9 +16,20 @@ from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 from protego import Protego
 from selectolax.lexbor import LexborHTMLParser, LexborNode
 
+from .assets import (
+    REVIEW_OCR_FAILED,
+    REVIEW_PDF_UNREADABLE,
+    OcrOverride,
+    process_image,
+    process_pdf,
+)
 from .config import Config
 from .errors import OfflineNetworkError, SteakScoutError
-from .menu import extract_specials_from_html, has_steak_subject
+from .menu import (
+    extract_specials_from_html,
+    extract_specials_from_text,
+    has_steak_subject,
+)
 from .models import (
     CrawlResult,
     CrawlStats,
@@ -26,6 +37,7 @@ from .models import (
     MenuLink,
     PendingLink,
     PublicationState,
+    SourceKind,
     Venue,
 )
 from .render import Renderer, escalation_reason, has_min_free_disk, visible_text
@@ -269,14 +281,25 @@ IMAGE_SKIP_TERMS = (
     "icon",
     "icons",
     "logo",
+    "logos",
     "favicon",
     "hero",
     "banner",
     "decor",
     "decoration",
+    "decorative",
     "sprite",
     "spacer",
     "placeholder",
+    "avatar",
+    "background",
+    "pattern",
+    "texture",
+    "divider",
+    "arrow",
+    "button",
+    "social",
+    "payment",
 )
 
 GENERIC_ANCHORS = {
@@ -300,6 +323,13 @@ class PageResponse:
     status: int
     headers: dict[str, str]
     body: str
+    content: bytes | None = None
+    metadata: dict | None = None
+
+    def raw_bytes(self) -> bytes:
+        if self.content is not None:
+            return self.content
+        return self.body.encode("utf-8", errors="surrogateescape")
 
 
 class Transport(Protocol):
@@ -336,16 +366,39 @@ class FixtureTransport:
         entry = self._responses.get(url)
         if entry is None:
             raise OfflineNetworkError(f"Offline: no recorded fixture for {url}")
-        body = entry.get("body")
-        if body is None:
-            body_file = entry.get("body_file")
-            if body_file is None:
-                body = ""
+        content: bytes | None = None
+        body: str
+        if "body_base64" in entry:
+            import base64
+
+            content = base64.b64decode(str(entry["body_base64"]))
+            body = content.decode("utf-8", errors="replace")
+        else:
+            body_value = entry.get("body")
+            if body_value is None:
+                body_file = entry.get("body_file")
+                if body_file is None:
+                    body = ""
+                else:
+                    fixture_path = self.config.http_fixture.parent / body_file
+                    binary = bool(entry.get("binary")) or fixture_path.suffix.lower() in {
+                        ".pdf",
+                        ".jpg",
+                        ".jpeg",
+                        ".png",
+                        ".gif",
+                        ".webp",
+                        ".bmp",
+                    }
+                    if binary:
+                        content = fixture_path.read_bytes()
+                        body = content.decode("utf-8", errors="replace")
+                    else:
+                        body = fixture_path.read_text(
+                            encoding=entry.get("encoding", "utf-8")
+                        )
             else:
-                fixture_path = self.config.http_fixture.parent / body_file
-                body = fixture_path.read_text(
-                    encoding=entry.get("encoding", "utf-8")
-                )
+                body = str(body_value)
         headers_out = {
             str(key).lower(): str(value)
             for key, value in (entry.get("headers") or {}).items()
@@ -354,6 +407,8 @@ class FixtureTransport:
             status=int(entry.get("status", 200)),
             headers=headers_out,
             body=str(body),
+            content=content,
+            metadata=entry,
         )
 
 
@@ -382,6 +437,7 @@ class HttpTransport:
             status=response.status_code,
             headers={key.lower(): value for key, value in response.headers.items()},
             body=response.text,
+            content=response.content,
         )
 
     def close(self) -> None:
@@ -508,7 +564,11 @@ def _fetch_page(
 
     if response.status == 304 and cached is not None:
         return cached
-    _write_page_cache(config, url, response, as_of)
+    is_binary = link_kind(url) in {"pdf", "image"} or str(
+        response.headers.get("content-type", "")
+    ).lower().startswith(("application/pdf", "image/"))
+    if not is_binary:
+        _write_page_cache(config, url, response, as_of)
     return response
 
 
@@ -1049,6 +1109,12 @@ def _record_failure(
                 for flag in venue.quality_flags
                 if flag != "crawl_truncated"
             ],
+            "review_reasons": [
+                reason
+                for reason in venue.review_reasons
+                if reason
+                not in {REVIEW_PDF_UNREADABLE, REVIEW_OCR_FAILED}
+            ],
         }
     )
     return with_schedule(updated, as_of)
@@ -1128,7 +1194,7 @@ class _RunBudget:
 
 
 def _response_size(response: PageResponse) -> int:
-    actual = len(response.body.encode("utf-8"))
+    actual = len(response.raw_bytes())
     header_size = 0
     for key, value in response.headers.items():
         if key.lower() == "content-length":
@@ -1225,6 +1291,107 @@ def _unique_menu_labels(links: list[MenuLink]) -> list[MenuLink]:
         used.add(label)
         result.append(link if label == link.label else link.model_copy(update={"label": label}))
     return result
+
+
+def _ocr_override_from_metadata(
+    metadata: dict | None, kind: str
+) -> OcrOverride | None:
+    """Build a recorded-fixture OCR override for offline tests.
+
+    Supports ``ocr_text`` (standalone image or single PDF page) and
+    ``ocr_pages`` (dict keyed by page number, or a candidate-ordered list) on
+    a recorded HTTP response entry. Live runs use the Tesseract subprocess.
+    """
+    if not isinstance(metadata, dict):
+        return None
+    pages = metadata.get("ocr_pages")
+    single = metadata.get("ocr_text")
+
+    if kind == "image":
+        if single is not None:
+            text = str(single)
+
+            def _image_override(_page: int | None, _index: int) -> str | None:
+                return text
+
+            return _image_override
+        if isinstance(pages, list) and pages:
+            text = str(pages[0])
+
+            def _image_list_override(_page: int | None, _index: int) -> str | None:
+                return text
+
+            return _image_list_override
+        return None
+
+    if isinstance(pages, dict):
+        mapping = {
+            int(key): str(value)
+            for key, value in pages.items()
+            if str(key).lstrip("-").isdigit()
+        }
+
+        def _dict_override(page: int | None, _index: int) -> str | None:
+            if page is None:
+                return None
+            value = mapping.get(page)
+            if value is None:
+                value = mapping.get(page - 1)
+            return value
+
+        return _dict_override
+    if isinstance(pages, list):
+        values = [str(value) for value in pages]
+
+        def _list_override(page: int | None, index: int) -> str | None:
+            if index < len(values):
+                return values[index]
+            return None
+
+        return _list_override
+    if single is not None:
+        text = str(single)
+
+        def _single_override(_page: int | None, _index: int) -> str | None:
+            return text
+
+        return _single_override
+    return None
+
+
+def _assets_evidence(
+    pages: list,
+    *,
+    url: str,
+    label: str,
+    kind: str,
+    as_of: date,
+) -> tuple[bool, bool]:
+    """Return (has_steak_night_special, has_steak_item) for asset pages."""
+    source_kind: SourceKind = "pdf" if kind == "pdf" else "image_ocr"
+    has_special = False
+    has_item = False
+    for page in pages:
+        text = page.text
+        if not text.strip():
+            continue
+        page_number = page.page_number if kind == "pdf" else None
+        if extract_specials_from_text(
+            text,
+            source_url=url,
+            source_label=label,
+            source_kind=source_kind,
+            verified_at=as_of,
+            page_number=page_number,
+        ):
+            has_special = True
+        if any(
+            has_steak_subject(line)
+            for line in text.splitlines()
+            if line.strip()
+        ):
+            has_item = True
+    return has_special, has_item
 
 
 def _hours_item_haystack(item: _FrontierItem) -> str:
@@ -1344,6 +1511,7 @@ def _crawl_venue(
         stats_pdfs = 0
         stats_ocr_pages = 0
         stats_images = 0
+        asset_review_reasons: set[str] = set()
         caps_hit: list[str] = []
         render_attempted = False
         static_content_seen = False
@@ -1805,42 +1973,122 @@ def _crawl_venue(
                             enqueue_discovered(link_url, link_anchor, link_score)
                     elif item.kind == "pdf":
                         stats_pdfs += 1
+                        label = derive_label(item.anchor, item.url, "Menu")
+                        raw_bytes = response.raw_bytes()
+                        asset_result = process_pdf(
+                            config,
+                            raw_bytes,
+                            url=item.url,
+                            label=label,
+                            anchor=item.anchor,
+                            context=item.priority,
+                            remaining_ocr_pages=max(
+                                0, caps.ocr_pages - stats_ocr_pages
+                            ),
+                            scratch_dir=scratch_dir,
+                            ocr_override=_ocr_override_from_metadata(
+                                response.metadata, "pdf"
+                            ),
+                        )
+                        mark_link_success(item, response)
+                        stats_ocr_pages += asset_result.ocr_pages
+                        asset_review_reasons.update(
+                            asset_result.review_reasons
+                        )
+                        asset_pages = [
+                            page.to_dict()
+                            for page in asset_result.pages
+                        ]
                         assets.append(
                             {
                                 "url": item.url,
                                 "kind": "pdf",
                                 "http_status": response.status,
-                                "sha256": hashlib.sha256(
-                                    response.body.encode("utf-8")
-                                ).hexdigest(),
-                                "label": derive_label(item.anchor, item.url, "Menu"),
+                                "sha256": asset_result.sha256,
+                                "label": label,
+                                "pages": asset_pages,
+                                "review_reasons": list(
+                                    asset_result.review_reasons
+                                ),
+                                "cached": asset_result.cached,
                             }
                         )
-                        mark_link_success(item, response)
-                        ocr_need = _pdf_ocr_page_count(response.body)
-                        remaining_ocr = caps.ocr_pages - stats_ocr_pages
-                        if ocr_need > remaining_ocr:
-                            stats_ocr_pages = caps.ocr_pages
-                            if not steak_night_found:
-                                add_cap("ocr_pages")
-                                remaining_items.append(item)
-                                stopped_by_cap = True
-                                break
-                        else:
-                            stats_ocr_pages += ocr_need
+                        asset_pages_specials, asset_pages_items = (
+                            _assets_evidence(
+                                asset_result.pages,
+                                url=item.url,
+                                label=label,
+                                kind="pdf",
+                                as_of=as_of,
+                            )
+                        )
+                        if asset_pages_specials:
+                            steak_night_found = True
+                        elif asset_pages_items:
+                            general_found = True
+                        if asset_pages_specials or asset_pages_items:
+                            link = pdf_links.get(item.url)
+                            if link is not None and not link.has_steak:
+                                pdf_links[item.url] = link.model_copy(
+                                    update={"has_steak": True}
+                                )
+                        if asset_result.cap_exceeded and not steak_night_found:
+                            add_cap("ocr_pages")
+                            remaining_items.append(item)
+                            stopped_by_cap = True
+                            break
                     else:
                         stats_images += 1
-                        assets.append(
-                            {
-                                "url": item.url,
-                                "kind": "image",
-                                "http_status": response.status,
-                                "sha256": hashlib.sha256(
-                                    response.body.encode("utf-8")
-                                ).hexdigest(),
-                                "label": derive_label(item.anchor, item.url, "Menu"),
-                            }
+                        label = derive_label(item.anchor, item.url, "Menu")
+                        raw_bytes = response.raw_bytes()
+                        asset_result = process_image(
+                            config,
+                            raw_bytes,
+                            url=item.url,
+                            label=label,
+                            anchor=item.anchor,
+                            context=item.priority,
+                            scratch_dir=scratch_dir,
+                            ocr_override=_ocr_override_from_metadata(
+                                response.metadata, "image"
+                            ),
+                            admitted=True,
                         )
+                        if not asset_result.skipped:
+                            asset_review_reasons.update(
+                                asset_result.review_reasons
+                            )
+                            assets.append(
+                                {
+                                    "url": item.url,
+                                    "kind": "image",
+                                    "http_status": response.status,
+                                    "sha256": asset_result.sha256,
+                                    "label": label,
+                                    "pages": [
+                                        page.to_dict()
+                                        for page in asset_result.pages
+                                    ],
+                                    "review_reasons": list(
+                                        asset_result.review_reasons
+                                    ),
+                                    "cached": asset_result.cached,
+                                }
+                            )
+                            (
+                                asset_pages_specials,
+                                asset_pages_items,
+                            ) = _assets_evidence(
+                                asset_result.pages,
+                                url=item.url,
+                                label=label,
+                                kind="image",
+                                as_of=as_of,
+                            )
+                            if asset_pages_specials:
+                                steak_night_found = True
+                            elif asset_pages_items:
+                                general_found = True
 
                 if stopped_by_cap or steak_night_found:
                     break
@@ -2019,6 +2267,14 @@ def _crawl_venue(
             evidence_status = EvidenceStatus.UNKNOWN
         if not truncated and general_found and not steak_night_found:
             evidence_status = EvidenceStatus.STEAK_GENERAL
+        if (
+            asset_review_reasons
+            and evidence_status
+            not in {EvidenceStatus.STEAK_NIGHT, EvidenceStatus.STEAK_GENERAL}
+        ):
+            # Unreadable PDFs / OCR failures never masquerade as absence
+            # (SPEC §6.2.1, issue #10).
+            evidence_status = EvidenceStatus.UNKNOWN
 
         if truncated:
             attempts = (
@@ -2062,6 +2318,19 @@ def _crawl_venue(
                 render_ms=render_ms,
             ),
             "quality_flags": quality_flags,
+            "review_reasons": sorted(
+                asset_review_reasons
+                | (
+                    set(venue.review_reasons)
+                    if resuming
+                    else {
+                        reason
+                        for reason in venue.review_reasons
+                        if reason
+                        not in {REVIEW_PDF_UNREADABLE, REVIEW_OCR_FAILED}
+                    }
+                )
+            ),
             "crawl_result": crawl_result,
             "caps_hit": caps_hit,
             "pending_links": pending_links,
@@ -2105,6 +2374,7 @@ def _defer_for_low_disk(venue: Venue, *, as_of: date) -> Venue:
             "last_error": "scratch_free_space_low",
             "blocked_reason": None,
             "http_status": None,
+            "review_reasons": [],
             "next_check_at": as_of,
         }
     )

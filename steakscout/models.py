@@ -209,6 +209,7 @@ class Venue(BaseModel):
     offer_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     venue_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     quality_flags: list[str] = Field(default_factory=list)
+    review_reasons: list[str] = Field(default_factory=list)
     content_hashes: dict[str, str] = Field(default_factory=dict)
     crawl_result: CrawlResult | None = None
     caps_hit: list[str] = Field(default_factory=list)
