@@ -28,7 +28,12 @@ from .models import (
 from .schedule import with_schedule
 from .state import read_venues, update_run_record, write_venues
 
+# SPEC §6.1.2: a truncated Venue resumes from pending_links with its caps
+# raised 1.5x for that visit. Used in _crawl_venue when pending links exist.
 TRUNCATED_RESUME_CAP_FACTOR = 1.5
+# _score_link starts every link at 1.0, so a higher score means a priority
+# link (specials/menu/day terms). When such a link is disallowed by robots.txt
+# and left uninspected, SPEC §8.1.1 sets partial_block.
 HIGH_PRIORITY_LINK_SCORE = 1.0
 
 SKIP_PATH_WORDS = (
