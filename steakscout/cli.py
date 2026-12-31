@@ -122,6 +122,11 @@ def build_parser() -> argparse.ArgumentParser:
     crawl_parser.add_argument("--max-browser-minutes", type=int, default=None)
     crawl_parser.add_argument("--max-bytes", type=int, default=None)
     crawl_parser.add_argument("--refresh", action="store_true")
+    crawl_parser.add_argument(
+        "--refresh-render",
+        action="store_true",
+        help="Invalidate the render cache for this run",
+    )
     _add_common(crawl_parser)
 
     extract_parser = subparsers.add_parser("extract", help="Extract evidence")
@@ -227,6 +232,7 @@ def _cmd_crawl(config: Config, args: argparse.Namespace) -> int:
         max_venues=args.max_venues,
         max_browser_minutes=args.max_browser_minutes,
         max_bytes=args.max_bytes,
+        refresh_render=args.refresh_render,
     )
     print(f"crawl: {count} venue(s) crawled")
     return 0

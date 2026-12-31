@@ -28,6 +28,7 @@ from .models import (
     PublicationState,
     Venue,
 )
+from .render import Renderer, escalation_reason, has_min_free_disk, visible_text
 from .schedule import with_schedule
 from .state import read_venues, update_run_record, write_venues
 
@@ -946,6 +947,7 @@ def _record_page(
     url: str,
     label: str,
     response: PageResponse,
+    source_kind: str = "static_html",
 ) -> None:
     body_sha = hashlib.sha256(response.body.encode("utf-8")).hexdigest()
     _write_scratch_page(scratch_dir, len(pages), response.body)
@@ -955,9 +957,52 @@ def _record_page(
             "label": label,
             "http_status": response.status,
             "sha256": body_sha,
+            "source_kind": source_kind,
             "body": response.body,
         }
     )
+
+
+def _record_rendered_page(
+    scratch_dir: Path,
+    pages: list[dict],
+    *,
+    url: str,
+    label: str,
+    html: str,
+    renderer_version: str,
+    http_status: int = 200,
+) -> None:
+    """Record a rendered DOM in place of the static page for the same URL."""
+    body_sha = hashlib.sha256(html.encode("utf-8")).hexdigest()
+    entry = {
+        "url": url,
+        "label": label,
+        "http_status": http_status,
+        "sha256": body_sha,
+        "source_kind": "browser",
+        "renderer_version": renderer_version,
+    }
+    existing = next(
+        (index for index, page in enumerate(pages) if page.get("url") == url),
+        None,
+    )
+    index = existing if existing is not None else len(pages)
+    _write_scratch_page(scratch_dir, index, html)
+    if existing is not None:
+        pages[existing] = entry
+    else:
+        pages.append(entry)
+
+
+@dataclass
+class _RenderCandidate:
+    url: str
+    label: str
+    anchor: str
+    kind: str
+    score: float
+    reason: str
 
 
 def _cleanup_scratch(scratch_dir: Path) -> None:
@@ -1224,6 +1269,7 @@ def _crawl_venue(
     as_of: date,
     limiter: DomainDelay,
     robots: RobotsPolicy,
+    renderer: Renderer | None = None,
     run_budget: _RunBudget | None = None,
 ) -> Venue:
     homepage = venue.website
@@ -1299,10 +1345,49 @@ def _crawl_venue(
         stats_ocr_pages = 0
         stats_images = 0
         caps_hit: list[str] = []
+        render_attempted = False
+        static_content_seen = False
+        render_candidate: _RenderCandidate | None = None
+        render_failure: str | None = None
 
         def add_cap(name: str) -> None:
             if name not in caps_hit:
                 caps_hit.append(name)
+
+        def note_render_candidate(
+            item: _FrontierItem,
+            *,
+            label: str,
+            html: str,
+            has_specials: bool,
+            has_steak_item: bool,
+        ) -> None:
+            nonlocal render_candidate
+            if render_attempted or has_specials:
+                return
+            reason = escalation_reason(
+                html,
+                has_specials=has_specials,
+                has_steak_item=has_steak_item,
+            )
+            if reason is None:
+                return
+            candidate = _RenderCandidate(
+                url=item.url,
+                label=label,
+                anchor=item.anchor,
+                kind=item.kind,
+                score=item.score,
+                reason=reason,
+            )
+            if render_candidate is None or (
+                candidate.score,
+                candidate.reason == "js_rendered",
+            ) > (
+                render_candidate.score,
+                render_candidate.reason == "js_rendered",
+            ):
+                render_candidate = candidate
 
         menu_links: dict[str, MenuLink] = {link.url: link for link in venue.menu_urls}
         pdf_links: dict[str, MenuLink] = {link.url: link for link in venue.pdf_menu_urls}
@@ -1418,6 +1503,8 @@ def _crawl_venue(
             home_capped = True
 
         if not home_capped:
+            if visible_text(home_response.body):
+                static_content_seen = True
             _record_page(
                 scratch_dir,
                 pages,
@@ -1435,10 +1522,21 @@ def _crawl_venue(
                 source_kind="static_html",
                 verified_at=as_of,
             )
+            home_general = False
             if home_specials:
                 steak_night_found = True
             elif _page_has_steak_item(home_response.body, homepage, "", "Home"):
+                home_general = True
                 general_found = True
+            note_render_candidate(
+                _frontier_item(
+                    homepage, "Home", PRIORITY_SCORES["P0"], kind="page"
+                ),
+                label="Home",
+                html=home_response.body,
+                has_specials=bool(home_specials),
+                has_steak_item=home_general,
+            )
 
             # Resume from saved pending links first (SPEC ?6.1.2).
             for pending_link in venue.pending_links:
@@ -1533,204 +1631,335 @@ def _crawl_venue(
                     stored_url, stored_link.label, score, kind=kind
                 )
 
+            # One static/frontier pass, then the single optional browser
+            # escalation pass when a static trigger fired (SPEC ?6.2).
             while True:
-                run_budget.record_elapsed(last_tick)
-                last_tick = time.perf_counter()
-                if steak_night_found:
-                    if hours_captured:
-                        break
-                    hours_item = _pop_hours_candidate(
-                        pending_items, pending_urls, queue, queued
-                    )
-                    if hours_item is None:
-                        break
-                    item = hours_item
-                elif pending_items:
-                    item = pending_items.pop(0)
-                    pending_urls.discard(item.url)
-                else:
-                    popped = pop_queued()
-                    if popped is None:
-                        break
-                    item = popped
+                while True:
+                    run_budget.record_elapsed(last_tick)
+                    last_tick = time.perf_counter()
+                    if steak_night_found:
+                        if hours_captured:
+                            break
+                        hours_item = _pop_hours_candidate(
+                            pending_items, pending_urls, queue, queued
+                        )
+                        if hours_item is None:
+                            break
+                        item = hours_item
+                    elif pending_items:
+                        item = pending_items.pop(0)
+                        pending_urls.discard(item.url)
+                    else:
+                        popped = pop_queued()
+                        if popped is None:
+                            break
+                        item = popped
 
-                cap_name: str | None = None
-                if item.kind == "page" and stats_html >= caps.html:
-                    cap_name = "html_pages"
-                elif item.kind == "pdf" and stats_pdfs >= caps.pdfs:
-                    cap_name = "pdfs"
-                elif item.kind == "image" and stats_images >= caps.images:
-                    cap_name = "images"
+                    cap_name: str | None = None
+                    if item.kind == "page" and stats_html >= caps.html:
+                        cap_name = "html_pages"
+                    elif item.kind == "pdf" and stats_pdfs >= caps.pdfs:
+                        cap_name = "pdfs"
+                    elif item.kind == "image" and stats_images >= caps.images:
+                        cap_name = "images"
+                    if (
+                        cap_name is None
+                        and (time.perf_counter() - visit_started) * 1000
+                        >= caps.render_ms
+                    ):
+                        cap_name = "render_ms"
+                    if (
+                        cap_name is None
+                        and run_budget.max_browser_minutes is not None
+                        and run_budget.browser_ms
+                        >= run_budget.max_browser_minutes * 60_000
+                    ):
+                        cap_name = "browser_minutes"
+                        run_budget.exhausted = True
+                    if (
+                        cap_name is None
+                        and run_budget.max_bytes is not None
+                        and run_budget.bytes_used >= run_budget.max_bytes
+                    ):
+                        cap_name = "bytes"
+                        run_budget.exhausted = True
+                    if cap_name is not None:
+                        if steak_night_found:
+                            # Finding steak_night ends the visit; the hours capture is
+                            # best-effort within the remaining budget (SPEC ?6.1.2).
+                            break
+                        add_cap(cap_name)
+                        remaining_items.append(item)
+                        stopped_by_cap = True
+                        break
+
+                    if not robots.allowed(item.url):
+                        if (
+                            item.priority in {"P0", "P1", "P2"}
+                            or item.score >= HIGH_PRIORITY_LINK_SCORE
+                        ):
+                            partial_block = True
+                        continue
+
+                    try:
+                        response = _fetch_page(
+                            config,
+                            transport,
+                            item.url,
+                            refresh=refresh,
+                            as_of=as_of,
+                            limiter=limiter,
+                        )
+                    except OfflineNetworkError:
+                        raise
+                    except Exception:
+                        mark_link_failed(item, status=None)
+                        continue
+
+                    if not 200 <= response.status < 300:
+                        mark_link_failed(item, status=response.status)
+                        continue
+
+                    if item.kind == "page" and _is_soft_404(response.body):
+                        mark_link_failed(item, status=404)
+                        continue
+
+                    size = _response_size(response)
+                    size_cap_name: str | None = None
+                    size_limit = (
+                        caps.html_bytes
+                        if item.kind == "page"
+                        else caps.pdf_bytes
+                        if item.kind == "pdf"
+                        else caps.image_bytes
+                    )
+                    if size > size_limit:
+                        size_cap_name = (
+                            "html_bytes"
+                            if item.kind == "page"
+                            else "pdf_bytes"
+                            if item.kind == "pdf"
+                            else "image_bytes"
+                        )
+                    if size_cap_name is not None:
+                        if steak_night_found:
+                            break
+                        add_cap(size_cap_name)
+                        remaining_items.append(item)
+                        stopped_by_cap = True
+                        break
+                    if (
+                        run_budget.max_bytes is not None
+                        and run_budget.bytes_used + size > run_budget.max_bytes
+                    ):
+                        if steak_night_found:
+                            break
+                        add_cap("bytes")
+                        run_budget.exhausted = True
+                        remaining_items.append(item)
+                        stopped_by_cap = True
+                        break
+                    run_budget.bytes_used += size
+
+                    if item.kind == "page":
+                        stats_html += 1
+                        if visible_text(response.body):
+                            static_content_seen = True
+                        label = derive_label(item.anchor, item.url)
+                        if item.url != homepage and _is_hours_item(item):
+                            hours_captured = True
+                        _record_page(
+                            scratch_dir,
+                            pages,
+                            url=item.url,
+                            label=label,
+                            response=response,
+                        )
+                        page_specials = extract_specials_from_html(
+                            response.body,
+                            source_url=item.url,
+                            source_label=label,
+                            source_kind="static_html",
+                            verified_at=as_of,
+                        )
+                        page_general = False
+                        if page_specials:
+                            steak_night_found = True
+                        else:
+                            page_general = _page_has_steak_item(
+                                response.body, item.url, item.anchor, f"{label} {item.anchor}"
+                            )
+                            if page_general:
+                                general_found = True
+                        note_render_candidate(
+                            item,
+                            label=label,
+                            html=response.body,
+                            has_specials=bool(page_specials),
+                            has_steak_item=page_general,
+                        )
+                        mark_link_success(item, response, has_steak=page_general)
+                        for link_url, link_anchor, link_score in _extract_links(
+                            response.body, item.url, page_context=label
+                        ):
+                            enqueue_discovered(link_url, link_anchor, link_score)
+                    elif item.kind == "pdf":
+                        stats_pdfs += 1
+                        assets.append(
+                            {
+                                "url": item.url,
+                                "kind": "pdf",
+                                "http_status": response.status,
+                                "sha256": hashlib.sha256(
+                                    response.body.encode("utf-8")
+                                ).hexdigest(),
+                                "label": derive_label(item.anchor, item.url, "Menu"),
+                            }
+                        )
+                        mark_link_success(item, response)
+                        ocr_need = _pdf_ocr_page_count(response.body)
+                        remaining_ocr = caps.ocr_pages - stats_ocr_pages
+                        if ocr_need > remaining_ocr:
+                            stats_ocr_pages = caps.ocr_pages
+                            if not steak_night_found:
+                                add_cap("ocr_pages")
+                                remaining_items.append(item)
+                                stopped_by_cap = True
+                                break
+                        else:
+                            stats_ocr_pages += ocr_need
+                    else:
+                        stats_images += 1
+                        assets.append(
+                            {
+                                "url": item.url,
+                                "kind": "image",
+                                "http_status": response.status,
+                                "sha256": hashlib.sha256(
+                                    response.body.encode("utf-8")
+                                ).hexdigest(),
+                                "label": derive_label(item.anchor, item.url, "Menu"),
+                            }
+                        )
+
+                if stopped_by_cap or steak_night_found:
+                    break
+                if render_attempted or render_candidate is None:
+                    break
+                candidate = render_candidate
+                render_candidate = None
+                render_attempted = True
                 if (
-                    cap_name is None
-                    and (time.perf_counter() - visit_started) * 1000
-                    >= caps.render_ms
-                ):
-                    cap_name = "render_ms"
-                if (
-                    cap_name is None
-                    and run_budget.max_browser_minutes is not None
+                    run_budget.max_browser_minutes is not None
                     and run_budget.browser_ms
                     >= run_budget.max_browser_minutes * 60_000
                 ):
-                    cap_name = "browser_minutes"
+                    add_cap("browser_minutes")
                     run_budget.exhausted = True
-                if (
-                    cap_name is None
-                    and run_budget.max_bytes is not None
-                    and run_budget.bytes_used >= run_budget.max_bytes
-                ):
-                    cap_name = "bytes"
-                    run_budget.exhausted = True
-                if cap_name is not None:
-                    if steak_night_found:
-                        # Finding steak_night ends the visit; the hours capture is
-                        # best-effort within the remaining budget (SPEC ?6.1.2).
-                        break
-                    add_cap(cap_name)
-                    remaining_items.append(item)
                     stopped_by_cap = True
-                    break
-
-                if not robots.allowed(item.url):
-                    if (
-                        item.priority in {"P0", "P1", "P2"}
-                        or item.score >= HIGH_PRIORITY_LINK_SCORE
-                    ):
-                        partial_block = True
-                    continue
-
-                try:
-                    response = _fetch_page(
-                        config,
-                        transport,
-                        item.url,
-                        refresh=refresh,
-                        as_of=as_of,
-                        limiter=limiter,
+                    remaining_items.append(
+                        _frontier_item(
+                            candidate.url,
+                            candidate.anchor or candidate.label,
+                            candidate.score,
+                            kind=candidate.kind,
+                        )
                     )
+                    break
+                try:
+                    if renderer is None:
+                        raise SteakScoutError("No browser renderer configured")
+                    limiter.wait(candidate.url)
+                    rendered = renderer.render(candidate.url, as_of=as_of)
+                    if (
+                        rendered.final_url
+                        and domain_key(rendered.final_url)
+                        != domain_key(candidate.url)
+                    ):
+                        raise SteakScoutError(
+                            "Cross-domain render redirect rejected: "
+                            f"{candidate.url} -> {rendered.final_url}"
+                        )
                 except OfflineNetworkError:
                     raise
-                except Exception:
-                    mark_link_failed(item, status=None)
-                    continue
-
-                if not 200 <= response.status < 300:
-                    mark_link_failed(item, status=response.status)
-                    continue
-
-                if item.kind == "page" and _is_soft_404(response.body):
-                    mark_link_failed(item, status=404)
-                    continue
-
-                size = _response_size(response)
-                size_cap_name: str | None = None
-                size_limit = (
-                    caps.html_bytes
-                    if item.kind == "page"
-                    else caps.pdf_bytes
-                    if item.kind == "pdf"
-                    else caps.image_bytes
-                )
-                if size > size_limit:
-                    size_cap_name = (
-                        "html_bytes"
-                        if item.kind == "page"
-                        else "pdf_bytes"
-                        if item.kind == "pdf"
-                        else "image_bytes"
-                    )
-                if size_cap_name is not None:
-                    if steak_night_found:
+                except Exception as exc:
+                    render_failure = f"{type(exc).__name__}: {exc}"
+                    if (
+                        candidate.reason == "js_rendered"
+                        and not general_found
+                        and not static_content_seen
+                    ):
+                        return _record_failure(
+                            venue,
+                            as_of=as_of,
+                            result=CrawlResult.ERROR,
+                            last_error=render_failure,
+                        )
+                else:
+                    rendered_html = rendered.html
+                    if _is_soft_404(rendered_html):
+                        mark_link_failed(
+                            _frontier_item(
+                                candidate.url,
+                                candidate.anchor,
+                                candidate.score,
+                                kind=candidate.kind,
+                            ),
+                            status=404,
+                        )
                         break
-                    add_cap(size_cap_name)
-                    remaining_items.append(item)
-                    stopped_by_cap = True
-                    break
-                if (
-                    run_budget.max_bytes is not None
-                    and run_budget.bytes_used + size > run_budget.max_bytes
-                ):
-                    if steak_night_found:
-                        break
-                    add_cap("bytes")
-                    run_budget.exhausted = True
-                    remaining_items.append(item)
-                    stopped_by_cap = True
-                    break
-                run_budget.bytes_used += size
-
-                if item.kind == "page":
-                    stats_html += 1
-                    label = derive_label(item.anchor, item.url)
-                    if item.url != homepage and _is_hours_item(item):
-                        hours_captured = True
-                    _record_page(
+                    _record_rendered_page(
                         scratch_dir,
                         pages,
-                        url=item.url,
-                        label=label,
-                        response=response,
+                        url=candidate.url,
+                        label=candidate.label,
+                        html=rendered_html,
+                        renderer_version=config.renderer_version,
+                        http_status=rendered.status,
                     )
-                    page_specials = extract_specials_from_html(
-                        response.body,
-                        source_url=item.url,
-                        source_label=label,
-                        source_kind="static_html",
+                    rendered_specials = extract_specials_from_html(
+                        rendered_html,
+                        source_url=candidate.url,
+                        source_label=candidate.label,
+                        source_kind="browser",
                         verified_at=as_of,
                     )
-                    page_general = False
-                    if page_specials:
+                    rendered_general = False
+                    if rendered_specials:
                         steak_night_found = True
                     else:
-                        page_general = _page_has_steak_item(
-                            response.body, item.url, item.anchor, f"{label} {item.anchor}"
+                        rendered_general = _page_has_steak_item(
+                            rendered_html,
+                            candidate.url,
+                            candidate.anchor,
+                            f"{candidate.label} {candidate.anchor}",
                         )
-                        if page_general:
+                        if rendered_general:
                             general_found = True
-                    mark_link_success(item, response, has_steak=page_general)
+                    rendered_response = PageResponse(
+                        status=rendered.status,
+                        headers={"content-type": "text/html; charset=utf-8"},
+                        body=rendered_html,
+                    )
+                    mark_link_success(
+                        _frontier_item(
+                            candidate.url,
+                            candidate.anchor,
+                            candidate.score,
+                            kind=candidate.kind,
+                        ),
+                        rendered_response,
+                        has_steak=rendered_general,
+                    )
+                    base_url = rendered.final_url or candidate.url
+                    if domain_key(base_url) != domain_key(candidate.url):
+                        base_url = candidate.url
                     for link_url, link_anchor, link_score in _extract_links(
-                        response.body, item.url, page_context=label
+                        rendered_html, base_url, page_context=candidate.label
                     ):
                         enqueue_discovered(link_url, link_anchor, link_score)
-                elif item.kind == "pdf":
-                    stats_pdfs += 1
-                    assets.append(
-                        {
-                            "url": item.url,
-                            "kind": "pdf",
-                            "http_status": response.status,
-                            "sha256": hashlib.sha256(
-                                response.body.encode("utf-8")
-                            ).hexdigest(),
-                            "label": derive_label(item.anchor, item.url, "Menu"),
-                        }
-                    )
-                    mark_link_success(item, response)
-                    ocr_need = _pdf_ocr_page_count(response.body)
-                    remaining_ocr = caps.ocr_pages - stats_ocr_pages
-                    if ocr_need > remaining_ocr:
-                        stats_ocr_pages = caps.ocr_pages
-                        if not steak_night_found:
-                            add_cap("ocr_pages")
-                            remaining_items.append(item)
-                            stopped_by_cap = True
-                            break
-                    else:
-                        stats_ocr_pages += ocr_need
-                else:
-                    stats_images += 1
-                    assets.append(
-                        {
-                            "url": item.url,
-                            "kind": "image",
-                            "http_status": response.status,
-                            "sha256": hashlib.sha256(
-                                response.body.encode("utf-8")
-                            ).hexdigest(),
-                            "label": derive_label(item.anchor, item.url, "Menu"),
-                        }
-                    )
+                if not queue and not pending_items:
+                    break
 
         run_budget.record_elapsed(last_tick)
         render_ms = round((time.perf_counter() - visit_started) * 1000)
@@ -1867,6 +2096,20 @@ def _pending_from_candidates(candidates: list[_FrontierItem]) -> list[PendingLin
     return pending
 
 
+def _defer_for_low_disk(venue: Venue, *, as_of: date) -> Venue:
+    """Defer a Venue without spending a failed attempt (SPEC §6.1.1)."""
+    return venue.model_copy(
+        update={
+            "evidence_status": EvidenceStatus.ERROR,
+            "crawl_result": CrawlResult.ERROR,
+            "last_error": "scratch_free_space_low",
+            "blocked_reason": None,
+            "http_status": None,
+            "next_check_at": as_of,
+        }
+    )
+
+
 def _read_plan_queue(config: Config) -> list[str]:
     path = config.plan_queue_path
     if not path.exists():
@@ -1890,6 +2133,8 @@ def crawl(
     max_venues: int | None = None,
     max_browser_minutes: int | None = None,
     max_bytes: int | None = None,
+    refresh_render: bool = False,
+    renderer: Renderer | None = None,
 ) -> int:
     started_at = time.perf_counter()
     budget = {
@@ -1932,10 +2177,22 @@ def crawl(
         max_bytes=max_bytes,
         max_browser_minutes=max_browser_minutes,
     )
+    owns_renderer = renderer is None
+    active_renderer = renderer or Renderer(
+        config,
+        offline=offline,
+        refresh_render=refresh_render,
+    )
     crawled = 0
     try:
-        for venue in targets:
+        for index, venue in enumerate(targets):
             if run_budget.exhausted:
+                break
+            if not has_min_free_disk(config):
+                for pending in targets[index:]:
+                    venues[pending.id] = _defer_for_low_disk(
+                        pending, as_of=as_of
+                    )
                 break
             updated = _crawl_venue(
                 config,
@@ -1945,6 +2202,7 @@ def crawl(
                 as_of=as_of,
                 limiter=limiter,
                 robots=robots,
+                renderer=active_renderer,
                 run_budget=run_budget,
             )
             venues[venue.id] = updated
@@ -1953,6 +2211,8 @@ def crawl(
     finally:
         if isinstance(transport, HttpTransport):
             transport.close()
+        if owns_renderer:
+            active_renderer.close()
     update_run_record(
         config,
         as_of=as_of,
