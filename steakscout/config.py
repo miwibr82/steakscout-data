@@ -126,7 +126,16 @@ class Config:
     national_bounds: Bbox = Bbox(*NATIONAL_BOUNDS)
     trial_bbox: Bbox = Bbox(*TRIAL_BBOX)
     user_agent: str = USER_AGENT
+    # Per-Venue crawl caps (SPEC §6.1). Caps are retried 1.5x on resume
+    # from pending_links (SPEC §6.1.2).
     max_html_pages: int = 8
+    max_pdfs: int = 5
+    max_ocr_pages: int = 8
+    max_images: int = 8
+    max_html_bytes: int = 3 * 1024 * 1024
+    max_pdf_bytes: int = 15 * 1024 * 1024
+    max_image_bytes: int = 12 * 1024 * 1024
+    max_render_ms: int = 20_000
     min_domain_delay_seconds: float = MIN_DOMAIN_DELAY_SECONDS
 
     @classmethod

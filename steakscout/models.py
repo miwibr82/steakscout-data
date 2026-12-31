@@ -223,6 +223,7 @@ class Venue(BaseModel):
     booking_url: str | None = None
     menu_urls: list[MenuLink] = Field(default_factory=list)
     pdf_menu_urls: list[MenuLink] = Field(default_factory=list)
+    link_failures: dict[str, int] = Field(default_factory=dict)
     first_seen_at: date
 
 
