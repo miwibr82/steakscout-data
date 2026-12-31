@@ -3,11 +3,13 @@ from __future__ import annotations
 import json
 import time
 from datetime import date
+from typing import cast
 
 from .config import Config
 from .crawl import page_cache_path
+from .render import read_render_cache
 from .menu import extract_specials_from_html, special_identity_key
-from .models import CrawlResult, EvidenceStatus, Special, Venue
+from .models import CrawlResult, EvidenceStatus, SourceKind, Special, Venue
 from .state import read_venues, update_run_record, write_venues
 
 SOURCE_BASE_CONFIDENCE: dict[str, float] = {
@@ -31,15 +33,23 @@ def _crawl_pages(config: Config, venue_id: str) -> list[tuple[dict, str]]:
         url = page.get("url")
         if not isinstance(url, str):
             continue
-        cache_file = page_cache_path(config, url)
-        if not cache_file.exists():
-            continue
-        try:
-            cached = json.loads(cache_file.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            continue
-        body = cached.get("body")
-        if isinstance(body, str):
+        body: str | None = None
+        if page.get("source_kind") == "browser":
+            rendered = read_render_cache(config, url)
+            if rendered is not None:
+                body = rendered.html
+        if body is None:
+            cache_file = page_cache_path(config, url)
+            if not cache_file.exists():
+                continue
+            try:
+                cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                continue
+            candidate = cached.get("body")
+            if isinstance(candidate, str):
+                body = candidate
+        if body is not None:
             pages.append((page, body))
     return pages
 
@@ -63,11 +73,18 @@ def extract(
         seen: set[tuple] = set()
         for page, body in pages:
             label = str(page.get("label") or "Specials")
+            raw_source_kind = page.get("source_kind")
+            source_kind: SourceKind = (
+                cast(SourceKind, raw_source_kind)
+                if raw_source_kind
+                in {"static_html", "browser", "pdf", "image_ocr"}
+                else "static_html"
+            )
             for special in extract_specials_from_html(
                 body,
                 source_url=page["url"],
                 source_label=label,
-                source_kind="static_html",
+                source_kind=source_kind,
                 verified_at=verified_at,
             ):
                 key = special_identity_key(special)

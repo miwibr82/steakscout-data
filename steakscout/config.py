@@ -16,6 +16,14 @@ USER_AGENT = (
     "(+https://github.com/miwibr82/steakscout-data; weekly venue data)"
 )
 
+# Browser escalation bounds (SPEC §6.1.1, §6.2, §8.6, issue #9).
+RENDERER_VERSION = "chromium-headless-shell-v1"
+RENDER_TIMEOUT_MS = 20_000
+BROWSER_WORKER_COUNT = 2
+RENDER_RECYCLE_PAGES = 25
+RENDER_MAX_RSS_BYTES = int(1.5 * 1024 * 1024 * 1024)
+MIN_SCRATCH_FREE_BYTES = 2 * 1024 * 1024 * 1024
+
 # Manifest order is [south, west, north, east] per SPEC §11.2.
 NATIONAL_BOUNDS = (-43.7, 112.9, -10.6, 153.6)
 TRIAL_BBOX = (-37.82, 144.75, -37.65, 144.99)
@@ -137,6 +145,12 @@ class Config:
     max_image_bytes: int = 12 * 1024 * 1024
     max_render_ms: int = 20_000
     min_domain_delay_seconds: float = MIN_DOMAIN_DELAY_SECONDS
+    renderer_version: str = RENDERER_VERSION
+    render_timeout_ms: int = RENDER_TIMEOUT_MS
+    browser_workers: int = BROWSER_WORKER_COUNT
+    render_recycle_pages: int = RENDER_RECYCLE_PAGES
+    render_max_rss_bytes: int = RENDER_MAX_RSS_BYTES
+    min_scratch_free_bytes: int = MIN_SCRATCH_FREE_BYTES
 
     @classmethod
     def for_workspace(cls, root: Path | str = ".") -> "Config":
@@ -200,6 +214,14 @@ class Config:
     @property
     def http_cache_dir(self) -> Path:
         return self.cache_dir / "http"
+
+    @property
+    def render_cache_dir(self) -> Path:
+        return self.cache_dir / "render"
+
+    @property
+    def render_fixture(self) -> Path:
+        return self.fixtures_dir / "render" / "responses.json"
 
     @property
     def scratch_root(self) -> Path:
