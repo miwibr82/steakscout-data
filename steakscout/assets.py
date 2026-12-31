@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Callable, Literal
 
 from .config import Config
+from .models import REVIEW_OCR_FAILED, REVIEW_PDF_UNREADABLE, ReviewReason
 
 PDF = "pdf"
 IMAGE = "image"
@@ -85,10 +86,6 @@ IMAGE_SKIP_TERMS = (
     "payment",
 )
 
-REVIEW_PDF_UNREADABLE = "pdf_unreadable"
-REVIEW_OCR_FAILED = "ocr_failed"
-
-
 @dataclass(frozen=True)
 class AssetPage:
     page_number: int | None
@@ -135,7 +132,7 @@ class AssetResult:
     ocr_failed: bool = False
     cap_exceeded: bool = False
     skipped: bool = False
-    review_reasons: tuple[str, ...] = ()
+    review_reasons: tuple[ReviewReason, ...] = ()
 
 
 OcrRunner = Callable[[Path], OcrOutcome]
@@ -212,6 +209,7 @@ def _page_signal_score(
     page_number: int,
     context: str,
     extra_text: str = "",
+    ink_ratio: float = 0.0,
 ) -> int:
     """Rank OCR candidates: page-level signal first, earlier pages tie-break."""
     score = 0
@@ -221,6 +219,8 @@ def _page_signal_score(
         if _has_term(extra_text, (term,)):
             # Signal found on this specific page outranks page order.
             score += 20
+    # Denser scanned pages (more ink) are more likely to carry menu text.
+    score += int(min(1.0, max(0.0, ink_ratio)) * 40)
     # Earlier pages are more likely to carry the menu's key sections.
     score += max(0, 100 - page_number)
     return score
@@ -312,10 +312,9 @@ class TesseractOcr:
                 ok=False,
                 error=f"tesseract_exit_{completed.returncode}: {detail}",
             )
-        text = completed.stdout or ""
-        if not text.strip():
-            return OcrOutcome(text="", ok=False, error="tesseract_empty_output")
-        return OcrOutcome(text=text)
+        # A successful OCR pass over a blank/textless image is not a failure;
+        # it simply yields no extracted text.
+        return OcrOutcome(text=completed.stdout or "")
 
 
 @dataclass
@@ -323,6 +322,50 @@ class _PdfPageHandle:
     page_number: int
     text: str
     renderer: Callable[[Path, int], None] | None
+    ink_scorer: Callable[[], float] | None = None
+
+
+def _bitmap_to_image(bitmap: object) -> object:
+    try:
+        return bitmap.to_pil()  # type: ignore[attr-defined]
+    except Exception:
+        from PIL import Image  # type: ignore[import-untyped]
+
+        buffer = bitmap.buffer  # type: ignore[attr-defined]
+        return Image.frombytes(
+            "RGBA",
+            (bitmap.width, bitmap.height),  # type: ignore[attr-defined]
+            bytes(buffer),
+            "raw",
+            "BGRA",
+        )
+
+
+def _page_ink_ratio(page: object) -> float:
+    """Cheap low-res ink density used to prioritise scanned OCR pages."""
+    bitmap = None
+    try:
+        bitmap = page.render(scale=0.35)  # type: ignore[attr-defined]
+        image = _bitmap_to_image(bitmap)
+        try:
+            gray = image.convert("L").resize((64, 64))  # type: ignore[attr-defined]
+            values = gray.tobytes()  # type: ignore[attr-defined]
+        finally:
+            close = getattr(image, "close", None)
+            if close is not None:
+                close()
+        if not values:
+            return 0.0
+        dark = sum(1 for value in values if value < 245)
+        return dark / len(values)
+    except Exception:
+        return 0.0
+    finally:
+        if bitmap is not None:
+            try:
+                bitmap.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
 
 
 class _UnreadablePdf(Exception):
@@ -359,30 +402,20 @@ def _open_pdf_pages(
             def render(image_path: Path, dpi: int, *, _page=page) -> None:
                 bitmap = _page.render(scale=dpi / 72.0)
                 try:
-                    try:
-                        image = bitmap.to_pil()
-                        image.save(image_path, format="PNG")
-                    except Exception:
-                        # Fall back to the raw BGRA buffer via Pillow.
-                        from PIL import Image  # type: ignore[import-untyped]
-
-                        buffer = bitmap.buffer
-                        image = Image.frombytes(
-                            "RGBA",
-                            (bitmap.width, bitmap.height),
-                            bytes(buffer),
-                            "raw",
-                            "BGRA",
-                        )
-                        image.save(image_path, format="PNG")
+                    image = _bitmap_to_image(bitmap)
+                    image.save(image_path, format="PNG")  # type: ignore[attr-defined]
                 finally:
                     bitmap.close()
+
+            def ink_scorer(*, _page=page) -> float:
+                return _page_ink_ratio(_page)
 
             pages.append(
                 _PdfPageHandle(
                     page_number=index + 1,
                     text=text,
                     renderer=render,
+                    ink_scorer=ink_scorer,
                 )
             )
         return document, pages
@@ -502,9 +535,9 @@ def process_pdf(
     scratch_asset_dir.mkdir(parents=True, exist_ok=True)
     pdf_path = scratch_asset_dir / f"{sha256}.pdf"
     rendered_paths: list[Path] = []
+    document: object | None = None
     try:
         pdf_path.write_bytes(raw)
-        document: object | None = None
         try:
             document, handles = _open_pdf_pages(
                 pdf_path, max_pages=config.max_pdf_pages
@@ -557,12 +590,16 @@ def process_pdf(
                     )
                 )
             else:
+                ink_ratio = (
+                    handle.ink_scorer() if handle.ink_scorer is not None else 0.0
+                )
                 ocr_candidates.append(
                     (
                         _page_signal_score(
                             page_number=handle.page_number,
                             context=context_haystack,
                             extra_text=cleaned,
+                            ink_ratio=ink_ratio,
                         ),
                         handle,
                     )
@@ -628,19 +665,20 @@ def process_pdf(
                             else:
                                 outcome = _run_ocr(runner, image_path)
             ocr_pages += 1
-            if outcome.ok and outcome.text.strip():
-                result_pages.append(
-                    AssetPage(
-                        page_number=handle.page_number,
-                        text=outcome.text.strip(),
-                        source="ocr",
+            if outcome.ok:
+                if outcome.text.strip():
+                    result_pages.append(
+                        AssetPage(
+                            page_number=handle.page_number,
+                            text=outcome.text.strip(),
+                            source="ocr",
+                        )
                     )
-                )
             else:
                 ocr_failed = True
 
         result_pages.sort(key=lambda page: page.page_number or 0)
-        review_reasons: list[str] = []
+        review_reasons: list[ReviewReason] = []
         if ocr_failed:
             review_reasons.append(REVIEW_OCR_FAILED)
         if not ocr_failed and not cap_exceeded:
@@ -690,6 +728,24 @@ def _image_dimensions(path: Path) -> tuple[int, int] | None:
         return None
 
 
+def _write_lower_res_image(path: Path, target: Path) -> bool:
+    try:
+        from PIL import Image  # type: ignore[import-untyped]
+    except ImportError:
+        return False
+    try:
+        with Image.open(path) as image:
+            width = max(1, int(image.width * PDF_RENDER_LOW_DPI / PDF_RENDER_DPI))
+            height = max(
+                1, int(image.height * PDF_RENDER_LOW_DPI / PDF_RENDER_DPI)
+            )
+            resized = image.resize((width, height))
+            resized.save(target, format="PNG")
+        return True
+    except Exception:
+        return False
+
+
 def process_image(
     config: Config,
     raw: bytes,
@@ -729,8 +785,20 @@ def process_image(
     scratch_asset_dir = scratch_dir / "assets"
     scratch_asset_dir.mkdir(parents=True, exist_ok=True)
     image_path = scratch_asset_dir / f"{sha256}{_safe_suffix(IMAGE, url)}"
+    low_path = scratch_asset_dir / f"{sha256}.low.png"
     try:
         image_path.write_bytes(raw)
+        dimensions = _image_dimensions(image_path)
+        if dimensions is not None and (
+            dimensions[0] < 300 or dimensions[1] < 300
+        ):
+            # Icon/small decorative image (SPEC §6.1.2).
+            return AssetResult(
+                kind=IMAGE,
+                sha256=sha256,
+                pages=[],
+                skipped=True,
+            )
         override_text = (
             _run_override(ocr_override, None, 0)
             if ocr_override is not None
@@ -738,45 +806,46 @@ def process_image(
         )
         if override_text is not None:
             outcome = OcrOutcome(text=override_text, ok=True)
+        elif dimensions is None:
+            outcome = OcrOutcome(
+                text="", ok=False, error="image_decode_failed"
+            )
         else:
-            dimensions = _image_dimensions(image_path)
-            if dimensions is None:
-                outcome = OcrOutcome(
-                    text="", ok=False, error="image_decode_failed"
+            outcome = _run_ocr(runner, image_path)
+            if not outcome.ok:
+                # One lower-DPI retry per image (SPEC §6.2.1).
+                if _write_lower_res_image(image_path, low_path):
+                    outcome = _run_ocr(runner, low_path)
+                else:
+                    outcome = _run_ocr(runner, image_path)
+        if outcome.ok:
+            if outcome.text.strip():
+                text = outcome.text.strip()
+                pages = [
+                    AssetPage(
+                        page_number=None,
+                        text=text,
+                        source="ocr",
+                    )
+                ]
+                _write_cache_if_success(
+                    config,
+                    kind=IMAGE,
+                    sha256=sha256,
+                    pages=pages,
+                    ocr_pages=0,
                 )
-            elif dimensions[0] < 300 or dimensions[1] < 300:
-                # Icon/small decorative image (SPEC §6.1.2).
                 return AssetResult(
                     kind=IMAGE,
                     sha256=sha256,
-                    pages=[],
-                    skipped=True,
+                    pages=pages,
+                    ocr_pages=0,
+                    ocr_pages_required=1,
                 )
-            else:
-                outcome = _run_ocr(runner, image_path)
-                if not outcome.ok:
-                    # One bounded retry of the same scratch file.
-                    outcome = _run_ocr(runner, image_path)
-        if outcome.ok and outcome.text.strip():
-            text = outcome.text.strip()
-            pages = [
-                AssetPage(
-                    page_number=None,
-                    text=text,
-                    source="ocr",
-                )
-            ]
-            _write_cache_if_success(
-                config,
-                kind=IMAGE,
-                sha256=sha256,
-                pages=pages,
-                ocr_pages=0,
-            )
             return AssetResult(
                 kind=IMAGE,
                 sha256=sha256,
-                pages=pages,
+                pages=[],
                 ocr_pages=0,
                 ocr_pages_required=1,
             )
@@ -790,14 +859,78 @@ def process_image(
             review_reasons=(REVIEW_OCR_FAILED,),
         )
     finally:
-        try:
-            image_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        for path in (image_path, low_path):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
         try:
             scratch_asset_dir.rmdir()
         except OSError:
             pass
+
+
+def ocr_override_from_metadata(
+    metadata: dict | None, kind: str
+) -> OcrOverride | None:
+    """Build a recorded-fixture OCR override for offline tests.
+
+    Supports ``ocr_text`` (standalone image or single PDF page) and
+    ``ocr_pages`` (dict keyed by page number, or a candidate-ordered list) on
+    a recorded HTTP response entry. Live runs use the Tesseract subprocess.
+    """
+    if not isinstance(metadata, dict):
+        return None
+    pages = metadata.get("ocr_pages")
+    single = metadata.get("ocr_text")
+
+    if kind == IMAGE:
+        text: str | None = None
+        if single is not None:
+            text = str(single)
+        elif isinstance(pages, list) and pages:
+            text = str(pages[0])
+        if text is None:
+            return None
+
+        def _image_override(_page: int | None, _index: int) -> str | None:
+            return text
+
+        return _image_override
+
+    if isinstance(pages, dict):
+        mapping = {
+            int(key): str(value)
+            for key, value in pages.items()
+            if str(key).lstrip("-").isdigit()
+        }
+
+        def _dict_override(page: int | None, _index: int) -> str | None:
+            if page is None:
+                return None
+            value = mapping.get(page)
+            if value is None:
+                value = mapping.get(page - 1)
+            return value
+
+        return _dict_override
+    if isinstance(pages, list):
+        values = [str(value) for value in pages]
+
+        def _list_override(page: int | None, index: int) -> str | None:
+            if index < len(values):
+                return values[index]
+            return None
+
+        return _list_override
+    if single is not None:
+        text = str(single)
+
+        def _single_override(_page: int | None, _index: int) -> str | None:
+            return text
+
+        return _single_override
+    return None
 
 
 __all__ = [
@@ -807,6 +940,7 @@ __all__ = [
     "TesseractOcr",
     "asset_cache_path",
     "is_plausible_menu_image",
+    "ocr_override_from_metadata",
     "process_image",
     "process_pdf",
     "read_asset_cache",

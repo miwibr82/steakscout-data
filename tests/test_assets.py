@@ -12,6 +12,7 @@ from steakscout.assets import (
     REVIEW_OCR_FAILED,
     REVIEW_PDF_UNREADABLE,
     OcrOutcome,
+    TesseractOcr,
     asset_cache_path,
     is_plausible_menu_image,
     process_image,
@@ -21,7 +22,7 @@ from steakscout.config import Config
 from steakscout.crawl import crawl, link_priority
 from steakscout.extract import extract
 from steakscout.models import AppCategory, EvidenceStatus, Venue
-from steakscout.state import read_venues
+from steakscout.state import read_venues, write_venues
 
 HOME = "https://www.taylorslakeshotel.com.au/"
 
@@ -340,6 +341,81 @@ def test_image_ocr_skips_icons_and_decor_and_caches_result(
     assert calls == 1
 
 
+def test_tesseract_ocr_runs_bounded_subprocess(
+    workspace: Path, monkeypatch
+) -> None:
+    import subprocess
+
+    config = _config(workspace)
+    calls: list[tuple] = []
+
+    def fake_run(*args, **kwargs):
+        calls.append((args, kwargs))
+        return subprocess.CompletedProcess(
+            args[0], 0, stdout="Every Tuesday night rump steak $25\n", stderr=""
+        )
+
+    monkeypatch.setattr("steakscout.assets.subprocess.run", fake_run)
+    ocr = TesseractOcr(config, timeout_seconds=7.5)
+    result = ocr(Path("scratch/page.png"))
+    assert result.ok
+    assert "rump steak" in result.text
+    args, kwargs = calls[0]
+    command = args[0]
+    assert command[0] == "tesseract"
+    assert command[1] == str(Path("scratch/page.png"))
+    assert command[2] == "stdout"
+    assert kwargs["timeout"] == 7.5
+    assert kwargs["check"] is False
+    assert "shell" not in kwargs
+
+    # Blank successful OCR is not an OCR failure.
+    monkeypatch.setattr(
+        "steakscout.assets.subprocess.run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout="", stderr=""),
+    )
+    blank = ocr(Path("scratch/blank.png"))
+    assert blank.ok and blank.text == ""
+
+    # Timeout is a bounded failure, not a crash.
+    def timeout_run(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs["timeout"])
+
+    monkeypatch.setattr("steakscout.assets.subprocess.run", timeout_run)
+    timed_out = ocr(Path("scratch/page.png"))
+    assert not timed_out.ok
+    assert "TimeoutExpired" in (timed_out.error or "")
+
+
+def test_successful_empty_ocr_is_not_failure(workspace: Path) -> None:
+    config = _config(workspace)
+    scratch = config.scratch_root / _venue().id
+    pdf = make_pdf([""])
+    pdf_result = process_pdf(
+        config,
+        pdf,
+        url="https://example.com/scan.pdf",
+        label="Menu",
+        remaining_ocr_pages=8,
+        scratch_dir=scratch,
+        ocr_runner=lambda _path: OcrOutcome(text="", ok=True),
+    )
+    assert not pdf_result.ocr_failed
+    assert pdf_result.review_reasons == ()
+    assert pdf_result.pages == []
+
+    image_result = process_image(
+        config,
+        png_bytes(),
+        url="https://example.com/menu-photo.png",
+        label="Menu Photo",
+        scratch_dir=scratch,
+        ocr_runner=lambda _path: OcrOutcome(text="", ok=True),
+    )
+    assert not image_result.ocr_failed
+    assert image_result.review_reasons == ()
+
+
 def test_image_ocr_failure_reports_ocr_failed(workspace: Path) -> None:
     config = _config(workspace)
     scratch = config.scratch_root / _venue().id
@@ -562,6 +638,16 @@ def test_crawl_asset_failure_produces_unknown_with_review_reason(
     assert extracted.evidence_status == EvidenceStatus.UNKNOWN
     assert extracted.evidence_status != EvidenceStatus.NO_STEAK
 
+    # Even if the Venue carried positive evidence on an earlier run, a fresh
+    # complete crawl whose asset failed must not become no_steak.
+    write_venues(
+        config,
+        [extracted.model_copy(update={"evidence_status": EvidenceStatus.STEAK_NIGHT})],
+    )
+    extract(config, as_of=date(2026, 12, 21))
+    retried = next(iter(read_venues(config).values()))
+    assert retried.evidence_status == EvidenceStatus.UNKNOWN
+
 
 def test_crawl_asset_size_cap_rejects_oversize_pdf(workspace: Path) -> None:
     pdf = make_pdf(["Every Tuesday night rump steak $25"])
@@ -586,3 +672,54 @@ def test_crawl_asset_size_cap_rejects_oversize_pdf(workspace: Path) -> None:
     venue = next(iter(read_venues(config).values()))
     assert "pdf_bytes" in venue.caps_hit
     assert venue.crawl_stats.pdfs == 0
+
+
+def test_crawl_asset_size_cap_rejects_oversize_image(workspace: Path) -> None:
+    responses = {
+        "https://www.taylorslakeshotel.com.au/images/specials-menu.png": {
+            "status": 200,
+            "headers": {"content-type": "image/png"},
+            "body_base64": base64.b64encode(png_bytes()).decode("ascii"),
+            "ocr_text": "Every Thursday night scotch fillet $29",
+        },
+    }
+    _prepare_asset_crawl(
+        workspace,
+        responses,
+        links="<a href='/images/specials-menu.png'>Specials Menu</a>",
+    )
+    config = Config(
+        root=workspace,
+        min_domain_delay_seconds=0.0,
+        max_image_bytes=10,
+    )
+    crawl(config, offline=True, refresh=False, as_of=date(2026, 12, 21))
+    venue = next(iter(read_venues(config).values()))
+    assert "image_bytes" in venue.caps_hit
+    assert venue.crawl_stats.images == 0
+
+
+def test_runtime_skipped_icon_does_not_consume_image_cap(
+    workspace: Path,
+) -> None:
+    tiny = png_bytes(100, 100)
+    responses = {
+        "https://www.taylorslakeshotel.com.au/images/menu-photo.png": {
+            "status": 200,
+            "headers": {"content-type": "image/png"},
+            "body_base64": base64.b64encode(tiny).decode("ascii"),
+            "ocr_text": "Should not be OCR'd",
+        },
+    }
+    config = _prepare_asset_crawl(
+        workspace,
+        responses,
+        links="<a href='/images/menu-photo.png'>Menu Photo</a>",
+    )
+    crawl(config, offline=True, refresh=False, as_of=date(2026, 12, 21))
+    venue = next(iter(read_venues(config).values()))
+    assert venue.crawl_stats.images == 0
+    index = json.loads(
+        (config.crawl_cache_dir / f"{venue.id}.json").read_text(encoding="utf-8")
+    )
+    assert index.get("assets", []) == []

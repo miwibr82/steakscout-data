@@ -17,9 +17,8 @@ from protego import Protego
 from selectolax.lexbor import LexborHTMLParser, LexborNode
 
 from .assets import (
-    REVIEW_OCR_FAILED,
-    REVIEW_PDF_UNREADABLE,
-    OcrOverride,
+    IMAGE_SKIP_TERMS,
+    ocr_override_from_metadata,
     process_image,
     process_pdf,
 )
@@ -31,12 +30,15 @@ from .menu import (
     has_steak_subject,
 )
 from .models import (
+    REVIEW_OCR_FAILED,
+    REVIEW_PDF_UNREADABLE,
     CrawlResult,
     CrawlStats,
     EvidenceStatus,
     MenuLink,
     PendingLink,
     PublicationState,
+    ReviewReason,
     SourceKind,
     Venue,
 )
@@ -277,31 +279,6 @@ NEGATIVE_TERMS = (
     "blog",
     "blogs",
 )
-IMAGE_SKIP_TERMS = (
-    "icon",
-    "icons",
-    "logo",
-    "logos",
-    "favicon",
-    "hero",
-    "banner",
-    "decor",
-    "decoration",
-    "decorative",
-    "sprite",
-    "spacer",
-    "placeholder",
-    "avatar",
-    "background",
-    "pattern",
-    "texture",
-    "divider",
-    "arrow",
-    "button",
-    "social",
-    "payment",
-)
-
 GENERIC_ANCHORS = {
     "here",
     "click here",
@@ -1249,31 +1226,6 @@ def _is_soft_404(html: str) -> bool:
     )
 
 
-_PDF_TEXT_OP = re.compile(rb"\b(?:Tj|TJ)\b")
-_PDF_PAGE_MARKER = re.compile(rb"/Type\s*/Page(?!s)")
-
-
-def _pdf_ocr_page_count(body: str) -> int:
-    """Approximate scanned-page count for PDFs; text-layer pages are free."""
-    data = body.encode("utf-8", errors="ignore")
-    if b"%PDF" not in data[:2048]:
-        return 0
-    markers = list(_PDF_PAGE_MARKER.finditer(data))
-    if markers:
-        scanned = 0
-        for index, marker in enumerate(markers):
-            end = markers[index + 1].start() if index + 1 < len(markers) else len(data)
-            page_chunk = data[marker.start() : min(end, marker.start() + 4096)]
-            if not _PDF_TEXT_OP.search(page_chunk):
-                scanned += 1
-        return scanned
-    if _PDF_TEXT_OP.search(data):
-        return 0
-    counts = [int(value) for value in re.findall(rb"/Count\s+(\d+)", data)]
-    pages = max(counts) if counts else 1
-    return max(1, pages)
-
-
 def _unique_menu_labels(links: list[MenuLink]) -> list[MenuLink]:
     used: set[str] = set()
     result: list[MenuLink] = []
@@ -1293,70 +1245,24 @@ def _unique_menu_labels(links: list[MenuLink]) -> list[MenuLink]:
     return result
 
 
-def _ocr_override_from_metadata(
-    metadata: dict | None, kind: str
-) -> OcrOverride | None:
-    """Build a recorded-fixture OCR override for offline tests.
-
-    Supports ``ocr_text`` (standalone image or single PDF page) and
-    ``ocr_pages`` (dict keyed by page number, or a candidate-ordered list) on
-    a recorded HTTP response entry. Live runs use the Tesseract subprocess.
-    """
-    if not isinstance(metadata, dict):
-        return None
-    pages = metadata.get("ocr_pages")
-    single = metadata.get("ocr_text")
-
-    if kind == "image":
-        if single is not None:
-            text = str(single)
-
-            def _image_override(_page: int | None, _index: int) -> str | None:
-                return text
-
-            return _image_override
-        if isinstance(pages, list) and pages:
-            text = str(pages[0])
-
-            def _image_list_override(_page: int | None, _index: int) -> str | None:
-                return text
-
-            return _image_list_override
-        return None
-
-    if isinstance(pages, dict):
-        mapping = {
-            int(key): str(value)
-            for key, value in pages.items()
-            if str(key).lstrip("-").isdigit()
-        }
-
-        def _dict_override(page: int | None, _index: int) -> str | None:
-            if page is None:
-                return None
-            value = mapping.get(page)
-            if value is None:
-                value = mapping.get(page - 1)
-            return value
-
-        return _dict_override
-    if isinstance(pages, list):
-        values = [str(value) for value in pages]
-
-        def _list_override(page: int | None, index: int) -> str | None:
-            if index < len(values):
-                return values[index]
-            return None
-
-        return _list_override
-    if single is not None:
-        text = str(single)
-
-        def _single_override(_page: int | None, _index: int) -> str | None:
-            return text
-
-        return _single_override
-    return None
+def _asset_record(
+    item: _FrontierItem,
+    response: PageResponse,
+    label: str,
+    *,
+    kind: str,
+    result,
+) -> dict:
+    return {
+        "url": item.url,
+        "kind": kind,
+        "http_status": response.status,
+        "sha256": result.sha256,
+        "label": label,
+        "pages": [page.to_dict() for page in result.pages],
+        "review_reasons": list(result.review_reasons),
+        "cached": result.cached,
+    }
 
 
 def _assets_evidence(
@@ -1511,7 +1417,7 @@ def _crawl_venue(
         stats_pdfs = 0
         stats_ocr_pages = 0
         stats_images = 0
-        asset_review_reasons: set[str] = set()
+        asset_review_reasons: set[ReviewReason] = set()
         caps_hit: list[str] = []
         render_attempted = False
         static_content_seen = False
@@ -1986,7 +1892,7 @@ def _crawl_venue(
                                 0, caps.ocr_pages - stats_ocr_pages
                             ),
                             scratch_dir=scratch_dir,
-                            ocr_override=_ocr_override_from_metadata(
+                            ocr_override=ocr_override_from_metadata(
                                 response.metadata, "pdf"
                             ),
                         )
@@ -1995,23 +1901,14 @@ def _crawl_venue(
                         asset_review_reasons.update(
                             asset_result.review_reasons
                         )
-                        asset_pages = [
-                            page.to_dict()
-                            for page in asset_result.pages
-                        ]
                         assets.append(
-                            {
-                                "url": item.url,
-                                "kind": "pdf",
-                                "http_status": response.status,
-                                "sha256": asset_result.sha256,
-                                "label": label,
-                                "pages": asset_pages,
-                                "review_reasons": list(
-                                    asset_result.review_reasons
-                                ),
-                                "cached": asset_result.cached,
-                            }
+                            _asset_record(
+                                item,
+                                response,
+                                label,
+                                kind="pdf",
+                                result=asset_result,
+                            )
                         )
                         asset_pages_specials, asset_pages_items = (
                             _assets_evidence(
@@ -2049,31 +1946,25 @@ def _crawl_venue(
                             anchor=item.anchor,
                             context=item.priority,
                             scratch_dir=scratch_dir,
-                            ocr_override=_ocr_override_from_metadata(
+                            ocr_override=ocr_override_from_metadata(
                                 response.metadata, "image"
                             ),
                             admitted=True,
                         )
-                        if not asset_result.skipped:
+                        if asset_result.skipped:
+                            stats_images -= 1
+                        else:
                             asset_review_reasons.update(
                                 asset_result.review_reasons
                             )
                             assets.append(
-                                {
-                                    "url": item.url,
-                                    "kind": "image",
-                                    "http_status": response.status,
-                                    "sha256": asset_result.sha256,
-                                    "label": label,
-                                    "pages": [
-                                        page.to_dict()
-                                        for page in asset_result.pages
-                                    ],
-                                    "review_reasons": list(
-                                        asset_result.review_reasons
-                                    ),
-                                    "cached": asset_result.cached,
-                                }
+                                _asset_record(
+                                    item,
+                                    response,
+                                    label,
+                                    kind="image",
+                                    result=asset_result,
+                                )
                             )
                             (
                                 asset_pages_specials,

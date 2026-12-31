@@ -13,10 +13,18 @@ from .menu import (
     extract_specials_from_text,
     special_identity_key,
 )
-from .models import CrawlResult, EvidenceStatus, SourceKind, Special, Venue
+from .models import (
+    REVIEW_OCR_FAILED,
+    REVIEW_PDF_UNREADABLE,
+    CrawlResult,
+    EvidenceStatus,
+    SourceKind,
+    Special,
+    Venue,
+)
 from .state import read_venues, update_run_record, write_venues
 
-ASSET_FAILURE_REASONS = {"pdf_unreadable", "ocr_failed"}
+ASSET_FAILURE_REASONS = frozenset({REVIEW_PDF_UNREADABLE, REVIEW_OCR_FAILED})
 
 SOURCE_BASE_CONFIDENCE: dict[str, float] = {
     "pdf": 0.82,
@@ -42,9 +50,7 @@ def _crawl_pages(config: Config, venue_id: str) -> list[tuple[dict, str]]:
     if not index:
         return []
     pages: list[tuple[dict, str]] = []
-    # Index path absence was already handled by _load_crawl_index.
-    crawl_cache_index = index
-    for page in crawl_cache_index.get("pages", []):
+    for page in index.get("pages", []):
         url = page.get("url")
         if not isinstance(url, str):
             continue
@@ -107,6 +113,17 @@ def extract(
             continue
         verified_at = venue.last_checked_at or as_of
         merged: dict[tuple, Special] = {}
+
+        def merge_specials(found: list[Special]) -> None:
+            for special in found:
+                key = special_identity_key(special)
+                existing = merged.get(key)
+                if existing is None or SOURCE_BASE_CONFIDENCE.get(
+                    special.source_kind, 0.30
+                ) > SOURCE_BASE_CONFIDENCE.get(existing.source_kind, 0.30):
+                    # Higher-confidence source keeps provenance (SPEC §7.1.2).
+                    merged[key] = special
+
         for page, body in pages:
             label = str(page.get("label") or "Specials")
             raw_source_kind = page.get("source_kind")
@@ -116,20 +133,15 @@ def extract(
                 in {"static_html", "browser", "pdf", "image_ocr"}
                 else "static_html"
             )
-            for special in extract_specials_from_html(
-                body,
-                source_url=page["url"],
-                source_label=label,
-                source_kind=source_kind,
-                verified_at=verified_at,
-            ):
-                key = special_identity_key(special)
-                existing = merged.get(key)
-                if existing is None or SOURCE_BASE_CONFIDENCE.get(
-                    special.source_kind, 0.30
-                ) > SOURCE_BASE_CONFIDENCE.get(existing.source_kind, 0.30):
-                    # Higher-confidence source keeps provenance (SPEC §7.1.2).
-                    merged[key] = special
+            merge_specials(
+                extract_specials_from_html(
+                    body,
+                    source_url=page["url"],
+                    source_label=label,
+                    source_kind=source_kind,
+                    verified_at=verified_at,
+                )
+            )
 
         for asset, asset_page in asset_pages:
             label = str(asset.get("label") or "Menu")
@@ -140,23 +152,20 @@ def extract(
                 if kind == "pdf" and asset_page.get("page_number") is not None
                 else None
             )
-            for special in extract_specials_from_text(
-                str(asset_page.get("text") or ""),
-                source_url=str(asset.get("url") or venue.website or ""),
-                source_label=label,
-                source_kind=source_kind,  # type: ignore[arg-type]
-                verified_at=verified_at,
-                page_number=page_number,
-            ):
-                key = special_identity_key(special)
-                existing = merged.get(key)
-                if existing is None or SOURCE_BASE_CONFIDENCE.get(
-                    special.source_kind, 0.30
-                ) > SOURCE_BASE_CONFIDENCE.get(existing.source_kind, 0.30):
-                    merged[key] = special
+            merge_specials(
+                extract_specials_from_text(
+                    str(asset_page.get("text") or ""),
+                    source_url=str(asset.get("url") or venue.website or ""),
+                    source_label=label,
+                    source_kind=source_kind,  # type: ignore[arg-type]
+                    verified_at=verified_at,
+                    page_number=page_number,
+                )
+            )
 
         specials: list[Special] = list(merged.values())
 
+        asset_failure = bool(set(venue.review_reasons) & ASSET_FAILURE_REASONS)
         updates: dict = {}
         if specials:
             updates["specials"] = specials
@@ -165,13 +174,12 @@ def extract(
                 SOURCE_BASE_CONFIDENCE.get(special.source_kind, 0.30)
                 for special in specials
             )
-        elif (
-            venue.review_reasons
-            and set(venue.review_reasons) & ASSET_FAILURE_REASONS
-            and venue.evidence_status
-            not in {EvidenceStatus.STEAK_NIGHT, EvidenceStatus.STEAK_GENERAL}
+        elif asset_failure and not (
+            venue.crawl_result == CrawlResult.FOUND
+            and venue.evidence_status == EvidenceStatus.STEAK_GENERAL
         ):
-            # Unreadable PDF / OCR failure never becomes no_steak (issue #10).
+            # Unreadable PDF / OCR failure never becomes no_steak (issue #10),
+            # even when the Venue carried positive evidence on an earlier run.
             updates["specials"] = []
             updates["evidence_status"] = EvidenceStatus.UNKNOWN
             updates["offer_confidence"] = None
