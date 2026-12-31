@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from datetime import date
 from pathlib import Path
 
@@ -8,7 +9,7 @@ from steakscout.config import Config
 from steakscout.crawl import _extract_links, crawl, link_priority
 from steakscout.derive import derive
 from steakscout.extract import extract
-from steakscout.models import AppCategory, Venue
+from steakscout.models import AppCategory, CrawlResult, EvidenceStatus, Venue
 from steakscout.state import read_venues, write_venues
 
 HOME = "https://www.taylorslakeshotel.com.au/"
@@ -37,7 +38,7 @@ def _venue(
 def _prepare(
     workspace: Path,
     home_html: str,
-    pages: dict[str, object],
+    pages: Mapping[str, object],
     *,
     config_kwargs: dict | None = None,
 ) -> Config:
@@ -677,3 +678,157 @@ def test_crawl_honours_max_venues_and_browser_budget(workspace: Path) -> None:
     assert truncated.crawl_result.value == "truncated"
     assert truncated.caps_hit == ["browser_minutes"]
     assert truncated.pending_links
+
+
+def test_page_context_and_negative_terms_affect_priority() -> None:
+    assert (
+        link_priority(
+            "https://example.com/download",
+            "Download",
+            page_context="Weekly Specials",
+        )
+        == "P1"
+    )
+    assert (
+        link_priority(
+            "https://example.com/download",
+            "Download",
+            page_context="Dinner Menu",
+        )
+        == "P2"
+    )
+    assert (
+        link_priority(
+            "https://example.com/wedding-specials", "Wedding Specials"
+        )
+        == "P3"
+    )
+    assert (
+        link_priority("https://example.com/specials", "Kids Menu") == "P3"
+    )
+    # A page heading is enough context for an otherwise generic link.
+    links = _extract_links(
+        "<h1>Weekly Specials</h1><a href='/download'>Download</a>",
+        "https://example.com/specials",
+    )
+    assert [url for url, _anchor, _score in links] == [
+        "https://example.com/download"
+    ]
+    score = links[0][2]
+    assert score >= 30.0
+
+
+def test_discovered_link_is_rescored_in_priority_queue(
+    workspace: Path,
+) -> None:
+    home = _html(
+        "<a href='/menu'>Menu</a>"
+        "<a href='/about'>About Us</a>"
+        "<a href='/zebra'>Details</a>"
+    )
+    pages = {
+        "https://www.taylorslakeshotel.com.au/menu": (
+            "<html><body><a href='/zebra'>Steak Night</a></body></html>"
+        ),
+        "https://www.taylorslakeshotel.com.au/about": (
+            "<html><body>About</body></html>"
+        ),
+        "https://www.taylorslakeshotel.com.au/zebra": (
+            "<html><body>Landing</body></html>"
+        ),
+    }
+    config = _prepare(workspace, home, pages)
+    crawl(config, offline=True, refresh=False, as_of=date(2026, 12, 21))
+    venue = _get_venue(config)
+    index = json.loads(
+        (config.crawl_cache_dir / f"{venue.id}.json").read_text(encoding="utf-8")
+    )
+    # Without re-scoring, /about would be fetched before /zebra by tie-break.
+    assert [page["url"] for page in index["pages"]] == [
+        HOME,
+        "https://www.taylorslakeshotel.com.au/menu",
+        "https://www.taylorslakeshotel.com.au/zebra",
+        "https://www.taylorslakeshotel.com.au/about",
+    ]
+
+
+def test_steak_general_sets_evidence_status(workspace: Path) -> None:
+    home = _html("<a href='/menu'>Menu</a>")
+    pages = {
+        "https://www.taylorslakeshotel.com.au/menu": (
+            "<html><body><p>Rump steak $36</p></body></html>"
+        )
+    }
+    config = _prepare(workspace, home, pages)
+    crawl(config, offline=True, refresh=False, as_of=date(2026, 12, 21))
+    venue = _get_venue(config)
+    assert venue.crawl_result == CrawlResult.FOUND
+    assert venue.evidence_status == EvidenceStatus.STEAK_GENERAL
+
+
+def test_second_truncation_parks_venue(workspace: Path) -> None:
+    links = "".join(
+        f"<a href='/specials/page-{index}'>Specials {index}</a>"
+        for index in range(1, 26)
+    )
+    pages = {
+        f"https://www.taylorslakeshotel.com.au/specials/page-{index}": (
+            f"<html><body><p>Specials {index}</p></body></html>"
+        )
+        for index in range(1, 26)
+    }
+    config = _prepare(workspace, _html(links), pages)
+
+    crawl(config, offline=True, refresh=False, as_of=date(2026, 12, 21))
+    first = _get_venue(config)
+    assert first.crawl_result == CrawlResult.TRUNCATED
+    assert first.attempts == 1
+    assert first.next_check_at == date(2026, 12, 21)
+
+    crawl(config, offline=True, refresh=False, as_of=date(2026, 12, 22))
+    second = _get_venue(config)
+    assert second.crawl_result == CrawlResult.TRUNCATED
+    assert second.attempts == 2
+    assert second.evidence_status == EvidenceStatus.UNKNOWN
+    assert "crawl_truncated" in second.quality_flags
+    assert second.next_check_at == date(2027, 6, 20)
+
+
+def test_pdf_link_health_drops_after_two_consecutive_failures(
+    workspace: Path,
+) -> None:
+    pdf_url = "https://www.taylorslakeshotel.com.au/menu.pdf"
+    config = _prepare(
+        workspace,
+        _html("<a href='/menu.pdf'>Dinner Menu</a>"),
+        {
+            pdf_url: {
+                "status": 200,
+                "headers": {"content-type": "application/pdf"},
+                "body": "%PDF-1.4\n/Type /Page\n(text) Tj\n",
+            }
+        },
+    )
+    crawl(config, offline=True, refresh=False, as_of=date(2026, 12, 21))
+    assert [link.url for link in _get_venue(config).pdf_menu_urls] == [pdf_url]
+
+    responses_path = workspace / "fixtures" / "http" / "responses.json"
+    responses = json.loads(responses_path.read_text(encoding="utf-8"))
+    responses[pdf_url] = {
+        "status": 404,
+        "headers": {"content-type": "text/html"},
+        "body": "Not found",
+    }
+    responses_path.write_text(json.dumps(responses), encoding="utf-8")
+
+    crawl(config, offline=True, refresh=True, as_of=date(2026, 12, 22))
+    first_failure = _get_venue(config)
+    assert first_failure.link_failures == {pdf_url: 1}
+    assert len(first_failure.pdf_menu_urls) == 1
+
+    crawl(config, offline=True, refresh=True, as_of=date(2026, 12, 23))
+    dropped = _get_venue(config)
+    assert dropped.link_failures == {pdf_url: 2}
+    assert dropped.pdf_menu_urls == []
+    # The Venue itself is retained despite the dead menu link.
+    assert dropped.last_checked_at == date(2026, 12, 23)

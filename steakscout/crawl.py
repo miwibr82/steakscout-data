@@ -7,14 +7,14 @@ import math
 import re
 import shutil
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 from protego import Protego
-from selectolax.lexbor import LexborHTMLParser
+from selectolax.lexbor import LexborHTMLParser, LexborNode
 
 from .config import Config
 from .errors import OfflineNetworkError, SteakScoutError
@@ -720,13 +720,39 @@ def link_priority(
 
     if path.strip("/") == "":
         return "P0"
+    if _negative_term_count(f"{path} {anchor}"):
+        return "P3"
     if _has_term(hay, HOURS_TERMS):
         return "P0"
     if _has_term(hay, SPECIAL_TERMS) or _has_term(hay, DAY_TERMS):
         return "P1"
     if _has_term(hay, MENU_TERMS):
         return "P2"
+    context_priority = _context_priority(page_context)
+    if context_priority is not None:
+        return context_priority
     return "P3"
+
+
+def _negative_term_count(text: str) -> int:
+    padded = f" {_normalise_text(text)} "
+    return sum(
+        1
+        for term in NEGATIVE_TERMS
+        if f" {_normalise_text(term)} " in padded
+    )
+
+
+def _context_priority(context: str) -> str | None:
+    if not context:
+        return None
+    if _has_term(context, HOURS_TERMS):
+        return "P0"
+    if _has_term(context, SPECIAL_TERMS) or _has_term(context, DAY_TERMS):
+        return "P1"
+    if _has_term(context, MENU_TERMS):
+        return "P2"
+    return None
 
 
 def priority_for_score(score: float) -> str:
@@ -774,11 +800,11 @@ def _score_link(
         ("opening", "trading", "contact"),
     )
     positives = sum(1 for group in positive_groups if _has_term(hay, group))
-    negatives = sum(
-        1
-        for term in NEGATIVE_TERMS
-        if f" {_normalise_text(term)} " in f" {_normalise_text(hay)} "
-    )
+    if page_context:
+        positives += sum(
+            1 for group in positive_groups if _has_term(page_context, group)
+        )
+    negatives = _negative_term_count(hay)
     bonus = max(0.0, min(9.0, positives * 0.75 - negatives * 1.25))
     return PRIORITY_SCORES[priority] + bonus
 
@@ -827,7 +853,7 @@ def _parse_dimension(value: str | None) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def _is_tiny_image(node: object) -> bool:
+def _is_tiny_image(node: LexborNode) -> bool:
     attrs = getattr(node, "attributes", {}) or {}
     width = _parse_dimension(attrs.get("width"))
     height = _parse_dimension(attrs.get("height"))
@@ -847,11 +873,13 @@ def _extract_links(
     title = _clean_text(title_node.text(strip=True)) if title_node else ""
     heading_node = tree.css_first("h1")
     heading = _clean_text(heading_node.text(strip=True)) if heading_node else ""
-    context = _clean_text(f"{page_context} {title} {heading}")[:240]
+    # Headings describe the page's purpose more reliably than a site-wide
+    # <title>, so use the title only when no heading exists.
+    context = _clean_text(f"{page_context} {heading or title}")[:240]
     seen: set[str] = set()
     links: list[tuple[str, str, float]] = []
 
-    candidates: list[tuple[object, str, str]] = []
+    candidates: list[tuple[LexborNode, str, str]] = []
     for node in tree.css("a[href]"):
         candidates.append((node, "href", ""))
     for node in tree.css("img[src]"):
@@ -1020,6 +1048,28 @@ class _FrontierItem:
     score: float
 
 
+_LINK_KINDS = {"page", "pdf", "image"}
+
+
+def _normalise_kind(kind: str | None, url: str) -> str:
+    if kind in _LINK_KINDS:
+        return kind
+    resolved = link_kind(url)
+    return resolved if resolved in _LINK_KINDS else "page"
+
+
+def _frontier_item(
+    url: str, anchor: str, score: float, *, kind: str | None = None
+) -> _FrontierItem:
+    return _FrontierItem(
+        url=url,
+        anchor=anchor,
+        kind=_normalise_kind(kind, url),
+        priority=priority_for_score(score),
+        score=score,
+    )
+
+
 @dataclass
 class _RunBudget:
     max_bytes: int | None = None
@@ -1027,6 +1077,9 @@ class _RunBudget:
     bytes_used: int = 0
     browser_ms: int = 0
     exhausted: bool = False
+
+    def record_elapsed(self, started: float) -> None:
+        self.browser_ms += round((time.perf_counter() - started) * 1000)
 
 
 def _response_size(response: PageResponse) -> int:
@@ -1085,17 +1138,28 @@ def _is_soft_404(html: str) -> bool:
     )
 
 
+_PDF_TEXT_OP = re.compile(rb"\b(?:Tj|TJ)\b")
+_PDF_PAGE_MARKER = re.compile(rb"/Type\s*/Page(?!s)")
+
+
 def _pdf_ocr_page_count(body: str) -> int:
     """Approximate scanned-page count for PDFs; text-layer pages are free."""
     data = body.encode("utf-8", errors="ignore")
     if b"%PDF" not in data[:2048]:
         return 0
-    if re.search(rb"\b(?:Tj|TJ)\b", data):
+    markers = list(_PDF_PAGE_MARKER.finditer(data))
+    if markers:
+        scanned = 0
+        for index, marker in enumerate(markers):
+            end = markers[index + 1].start() if index + 1 < len(markers) else len(data)
+            page_chunk = data[marker.start() : min(end, marker.start() + 4096)]
+            if not _PDF_TEXT_OP.search(page_chunk):
+                scanned += 1
+        return scanned
+    if _PDF_TEXT_OP.search(data):
         return 0
-    pages = len(re.findall(rb"/Type\s*/Page(?!s)", data))
-    if pages == 0:
-        counts = [int(value) for value in re.findall(rb"/Count\s+(\d+)", data)]
-        pages = max(counts) if counts else 1
+    counts = [int(value) for value in re.findall(rb"/Count\s+(\d+)", data)]
+    pages = max(counts) if counts else 1
     return max(1, pages)
 
 
@@ -1131,16 +1195,22 @@ def _is_hours_item(item: _FrontierItem) -> bool:
 
 def _pop_hours_candidate(
     pending_items: list[_FrontierItem],
+    pending_urls: set[str],
     queue: list[tuple[float, str, int, _FrontierItem]],
+    queued: dict[str, _FrontierItem],
 ) -> _FrontierItem | None:
     for index, item in enumerate(pending_items):
         if _is_hours_item(item):
+            pending_urls.discard(item.url)
             return pending_items.pop(index)
     for index, entry in enumerate(queue):
         item = entry[3]
+        if queued.get(item.url) is not item:
+            continue
         if _is_hours_item(item):
             queue.pop(index)
             heapq.heapify(queue)
+            del queued[item.url]
             return item
     return None
 
@@ -1192,6 +1262,8 @@ def _crawl_venue(
                 last_error=f"{type(exc).__name__}: {exc}",
             )
 
+        run_budget.record_elapsed(visit_started)
+        last_tick = time.perf_counter()
         status = home_response.status
         if status in {401, 403}:
             return _record_failure(
@@ -1322,7 +1394,9 @@ def _crawl_venue(
             counter[0] += 1
 
         visited: set[str] = {homepage}
+        queued: dict[str, _FrontierItem] = {}
         pending_items: list[_FrontierItem] = []
+        pending_urls: set[str] = set()
         remaining_items: list[_FrontierItem] = []
         partial_block = False
         steak_night_found = False
@@ -1370,81 +1444,115 @@ def _crawl_venue(
             for pending_link in venue.pending_links:
                 if pending_link.url == homepage:
                     continue
-                kind = (
-                    pending_link.kind
-                    if pending_link.kind in {"page", "pdf", "image"}
-                    else link_kind(pending_link.url)
-                )
-                if kind not in {"page", "pdf", "image"}:
-                    kind = "page"
+                kind = _normalise_kind(pending_link.kind, pending_link.url)
                 score = float(pending_link.score)
                 if score <= 0:
                     score = _score_link(pending_link.url, "")
+                if pending_link.url in pending_urls:
+                    continue
                 pending_items.append(
-                    _FrontierItem(
-                        url=pending_link.url,
-                        anchor="",
-                        kind=kind,
-                        priority=priority_for_score(score),
-                        score=score,
-                    )
+                    _frontier_item(pending_link.url, "", score, kind=kind)
                 )
+                pending_urls.add(pending_link.url)
                 visited.add(pending_link.url)
+            pending_items.sort(key=lambda item: -item.score)
+
+            def enqueue_discovered(
+                link_url: str,
+                link_anchor: str,
+                link_score: float,
+                *,
+                kind: str | None = None,
+            ) -> None:
+                if resuming and link_url in previously_inspected:
+                    return
+                if link_url in pending_urls:
+                    for index, pending_existing in enumerate(pending_items):
+                        if pending_existing.url != link_url:
+                            continue
+                        if link_score > pending_existing.score:
+                            pending_items[index] = _frontier_item(
+                                link_url,
+                                link_anchor or pending_existing.anchor,
+                                link_score,
+                                kind=pending_existing.kind,
+                            )
+                            pending_items.sort(key=lambda item: -item.score)
+                        elif link_anchor and not pending_existing.anchor:
+                            pending_existing.anchor = link_anchor
+                        return
+                existing = queued.get(link_url)
+                if existing is not None:
+                    # Re-score queued links when a fetched page offers a
+                    # stronger anchor/context signal (SPEC ?6.1.2).
+                    if link_score > existing.score:
+                        updated = _frontier_item(
+                            link_url,
+                            link_anchor or existing.anchor,
+                            link_score,
+                            kind=kind or existing.kind,
+                        )
+                        queued[link_url] = updated
+                        push_item(updated)
+                    elif link_anchor and not existing.anchor:
+                        existing.anchor = link_anchor
+                    return
+                if link_url in visited:
+                    return
+                visited.add(link_url)
+                item = _frontier_item(
+                    link_url, link_anchor, link_score, kind=kind
+                )
+                queued[link_url] = item
+                push_item(item)
+
+            def pop_queued() -> _FrontierItem | None:
+                while queue:
+                    candidate = heapq.heappop(queue)[3]
+                    if queued.get(candidate.url) is candidate:
+                        del queued[candidate.url]
+                        return candidate
+                return None
 
             for link_url, link_anchor, link_score in _extract_links(
                 home_response.body, homepage, page_context="Home"
             ):
-                if resuming and link_url in previously_inspected:
-                    continue
-                if link_url not in visited:
-                    visited.add(link_url)
-                    push_item(
-                        _FrontierItem(
-                            url=link_url,
-                            anchor=link_anchor,
-                            kind=link_kind(link_url),
-                            priority=priority_for_score(link_score),
-                            score=link_score,
-                        )
-                    )
+                enqueue_discovered(link_url, link_anchor, link_score)
 
             # Existing menu/PDF links are re-checked on every visit (SPEC ?7.4).
             for stored_link in list(menu_links.values()) + list(pdf_links.values()):
                 stored_url = stored_link.url
-                if stored_url in visited:
-                    continue
-                if resuming and stored_url in previously_inspected:
-                    continue
-                kind = "pdf" if stored_url in pdf_links else link_kind(stored_url)
-                if kind not in {"page", "pdf", "image"}:
-                    kind = "page"
+                kind = (
+                    "pdf"
+                    if stored_url in pdf_links
+                    else _normalise_kind(None, stored_url)
+                )
                 computed = _score_link(stored_url, stored_link.label)
                 score = max(computed, PRIORITY_SCORES["P2"])
-                visited.add(stored_url)
-                push_item(
-                    _FrontierItem(
-                        url=stored_url,
-                        anchor=stored_link.label,
-                        kind=kind,
-                        priority=priority_for_score(score),
-                        score=score,
-                    )
+                enqueue_discovered(
+                    stored_url, stored_link.label, score, kind=kind
                 )
 
             while True:
+                run_budget.record_elapsed(last_tick)
+                last_tick = time.perf_counter()
                 if steak_night_found:
                     if hours_captured:
                         break
-                    hours_item = _pop_hours_candidate(pending_items, queue)
+                    hours_item = _pop_hours_candidate(
+                        pending_items, pending_urls, queue, queued
+                    )
                     if hours_item is None:
                         break
                     item = hours_item
                 elif pending_items:
                     item = pending_items.pop(0)
-                elif queue:
-                    item = heapq.heappop(queue)[3]
+                    pending_urls.discard(item.url)
                 else:
-                    break
+                    popped = pop_queued()
+                    if popped is None:
+                        break
+                    item = popped
 
                 cap_name: str | None = None
                 if item.kind == "page" and stats_html >= caps.html:
@@ -1584,19 +1692,7 @@ def _crawl_venue(
                     for link_url, link_anchor, link_score in _extract_links(
                         response.body, item.url, page_context=label
                     ):
-                        if resuming and link_url in previously_inspected:
-                            continue
-                        if link_url not in visited:
-                            visited.add(link_url)
-                            push_item(
-                                _FrontierItem(
-                                    url=link_url,
-                                    anchor=link_anchor,
-                                    kind=link_kind(link_url),
-                                    priority=priority_for_score(link_score),
-                                    score=link_score,
-                                )
-                            )
+                        enqueue_discovered(link_url, link_anchor, link_score)
                 elif item.kind == "pdf":
                     stats_pdfs += 1
                     assets.append(
@@ -1636,6 +1732,8 @@ def _crawl_venue(
                         }
                     )
 
+        run_budget.record_elapsed(last_tick)
+        render_ms = round((time.perf_counter() - visit_started) * 1000)
         index_path = config.crawl_cache_dir / f"{venue.id}.json"
         index_path.parent.mkdir(parents=True, exist_ok=True)
         index_payload: dict = {
@@ -1665,19 +1763,13 @@ def _crawl_venue(
         if home_capped:
             truncated = True
             pending_candidates = [
-                _FrontierItem(
-                    url=homepage,
-                    anchor="",
-                    kind="page",
-                    priority="P0",
-                    score=PRIORITY_SCORES["P0"],
-                )
+                _frontier_item(homepage, "", PRIORITY_SCORES["P0"], kind="page")
             ]
         else:
             pending_candidates = (
                 pending_items
                 + remaining_items
-                + [entry[3] for entry in queue]
+                + list(queued.values())
             )
             truncated = bool(pending_candidates) and stopped_by_cap
 
@@ -1696,6 +1788,8 @@ def _crawl_venue(
             evidence_status = EvidenceStatus.UNKNOWN
         if truncated and evidence_status == EvidenceStatus.NO_STEAK:
             evidence_status = EvidenceStatus.UNKNOWN
+        if not truncated and general_found and not steak_night_found:
+            evidence_status = EvidenceStatus.STEAK_GENERAL
 
         if truncated:
             attempts = (
@@ -1736,7 +1830,7 @@ def _crawl_venue(
                 pdfs=stats_pdfs,
                 ocr_pages=stats_ocr_pages,
                 images=stats_images,
-                render_ms=0,
+                render_ms=render_ms,
             ),
             "quality_flags": quality_flags,
             "crawl_result": crawl_result,
