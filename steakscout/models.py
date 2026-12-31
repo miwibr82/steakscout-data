@@ -216,7 +216,6 @@ class Venue(BaseModel):
     crawl_stats: CrawlStats = Field(default_factory=CrawlStats)
     blocked_reason: str | None = None
     http_status: int | None = None
-    rendered_with_browser: bool = False
     specials: list[Special] = Field(default_factory=list)
     steak_items: list[SteakItem] = Field(default_factory=list)
     opening_hours: OpeningHours | None = None

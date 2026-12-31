@@ -81,9 +81,7 @@ def build_funnel(venues: Iterable[Venue]) -> dict[str, Any]:
         "plausible": len(venue_list) - excluded_total,
         "crawled": crawled_static,
         "crawled_static": crawled_static,
-        "crawled_browser": sum(
-            1 for venue in venue_list if venue.rendered_with_browser
-        ),
+        "crawled_browser": 0,
         "evidence_found": sum(
             1
             for venue in venue_list

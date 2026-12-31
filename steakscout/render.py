@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Protocol
+from urllib.parse import urlsplit
 
 from selectolax.lexbor import LexborHTMLParser
 
@@ -46,16 +47,19 @@ _JS_FRAMEWORK_MARKERS = (
     "__nuxt__",
     "data-reactroot",
     "ng-app",
+    "ng-version",
+    "__next",
+    "__nuxt",
     "window.__initial_state__",
     "data-v-",
 )
-_JS_HYDRATION_MARKERS = ("__next", "__nuxt", "ng-version", "data-reactroot")
 
 
 @dataclass(frozen=True)
 class RenderCapture:
     html: str
     final_url: str
+    status: int = 200
 
 
 @dataclass(frozen=True)
@@ -64,6 +68,7 @@ class RenderResult:
     final_url: str
     html: str
     renderer_version: str
+    status: int = 200
 
 
 def _normalise_space(value: str) -> str:
@@ -107,27 +112,33 @@ def is_js_rendered(html: str) -> bool:
     compact_length = len(re.sub(r"\s+", "", text))
     has_framework_marker = any(
         marker in lowered for marker in _JS_FRAMEWORK_MARKERS
-    ) or any(marker in lowered for marker in _JS_HYDRATION_MARKERS)
+    )
     has_mount = bool(_JS_MOUNT_PATTERN.search(html))
     scripts = _script_count(html)
     if has_framework_marker or (has_mount and scripts > 0):
         return compact_length < 300
-    if scripts > 0 and compact_length < 30:
-        return True
-    if "<noscript" in lowered and scripts > 0 and compact_length < 30:
-        return True
-    return False
+    return scripts > 0 and compact_length < 30
+
+
+_OFFER_CONTEXT_RE = re.compile(
+    r"\b(?:special|specials|deal|deals|offer|offers|night|nights|"
+    r"steak|menu|dining|dinner|lunch|what'?s\s+on|events?)\b"
+)
 
 
 def has_static_steak_day_signals(html: str) -> bool:
-    """True when static text contains a steak subject or recurring day token."""
+    """True when static text shows a steak signal or a day tied to an offer.
+
+    A bare weekday token in opening hours ("Mon-Sun") is not a signal; the day
+    must sit alongside steak/specials/menu context (SPEC §6.2).
+    """
     text = visible_text(html)
     if not text:
         return False
     lowered = text.lower()
     if re.search(r"\bsteaks?\b", lowered) or has_steak_subject(text):
         return True
-    if parse_weekdays(text):
+    if parse_weekdays(text) and _OFFER_CONTEXT_RE.search(lowered):
         return True
     return False
 
@@ -153,22 +164,6 @@ def escalation_reason(
     if has_static_steak_day_signals(html):
         return "static_signals_inconclusive"
     return None
-
-
-def should_escalate(
-    html: str,
-    *,
-    has_specials: bool = False,
-    has_steak_item: bool = False,
-) -> bool:
-    return (
-        escalation_reason(
-            html,
-            has_specials=has_specials,
-            has_steak_item=has_steak_item,
-        )
-        is not None
-    )
 
 
 def _url_hash(url: str) -> str:
@@ -209,6 +204,7 @@ def read_render_cache(config: Config, url: str) -> RenderResult | None:
         final_url=str(data.get("final_url") or url),
         html=html,
         renderer_version=config.renderer_version,
+        status=int(data.get("status", 200)),
     )
 
 
@@ -225,6 +221,7 @@ def write_render_cache(
         "final_url": result.final_url,
         "html": result.html,
         "renderer_version": result.renderer_version,
+        "status": result.status,
     }
     if as_of is not None:
         payload["rendered_at"] = as_of.isoformat()
@@ -238,8 +235,6 @@ def write_render_cache(
 
 class FixtureRenderer:
     """Offline renderer backed by fixtures/render/responses.json."""
-
-    is_live = False
 
     def __init__(self, config: Config) -> None:
         self.config = config
@@ -279,6 +274,7 @@ class FixtureRenderer:
         return RenderCapture(
             html=str(body),
             final_url=str(entry.get("final_url") or url),
+            status=status,
         )
 
 
@@ -295,18 +291,41 @@ class BrowserBackend(Protocol):
     def close(self) -> None: ...
 
 
-def _process_rss_bytes(pid: int) -> int:
-    if pid <= 0:
+def _process_tree_rss_bytes(pid: int) -> int:
+    """RSS of the browser process plus its child processes on Linux."""
+    if pid <= 0 or not sys.platform.startswith("linux"):
         return 0
-    if sys.platform.startswith("linux"):
+    total = 0
+    seen: set[int] = set()
+    pending = [pid]
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
         try:
-            status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
+            status = Path(f"/proc/{current}/status").read_text(encoding="utf-8")
         except OSError:
-            return 0
+            continue
         match = re.search(r"^VmRSS:\s+(\d+)\s+kB", status, re.MULTILINE)
         if match:
-            return int(match.group(1)) * 1024
-    return 0
+            total += int(match.group(1)) * 1024
+        children_dir = Path(f"/proc/{current}/task")
+        try:
+            tasks = list(children_dir.iterdir())
+        except OSError:
+            tasks = []
+        for task in tasks:
+            try:
+                raw_children = (task / "children").read_text(encoding="utf-8")
+            except OSError:
+                continue
+            pending.extend(
+                int(token)
+                for token in raw_children.split()
+                if token.isdigit()
+            )
+    return total
 
 
 def _browser_pid(browser: Any) -> int:
@@ -369,15 +388,35 @@ class PlaywrightBrowserBackend:
             context_kwargs["user_agent"] = user_agent
         context = browser.new_context(**context_kwargs)
         try:
+            initial_host = (urlsplit(url).hostname or "").lower().removeprefix(
+                "www."
+            )
+
             def _handle_route(route: Any) -> None:
                 request = getattr(route, "request", None)
                 resource_type = getattr(request, "resource_type", None)
                 if resource_type is None and callable(request):
                     try:
-                        resource_type = request().resource_type
+                        request = request()
+                        resource_type = request.resource_type
                     except Exception:
                         resource_type = None
-                if resource_type in _ABORTED_RESOURCE_TYPES:
+                request_url = getattr(request, "url", "") or ""
+                request_host = (
+                    (urlsplit(str(request_url)).hostname or "")
+                    .lower()
+                    .removeprefix("www.")
+                )
+                cross_domain_document = (
+                    resource_type == "document"
+                    and bool(request_host)
+                    and bool(initial_host)
+                    and request_host != initial_host
+                )
+                if (
+                    resource_type in _ABORTED_RESOURCE_TYPES
+                    or cross_domain_document
+                ):
                     route.abort()
                 else:
                     route.continue_()
@@ -389,7 +428,9 @@ class PlaywrightBrowserBackend:
             set_timeout = getattr(page, "set_default_timeout", None)
             if callable(set_timeout):
                 set_timeout(timeout_ms)
-            page.goto(url, timeout=timeout_ms, wait_until="domcontentloaded")
+            response = page.goto(
+                url, timeout=timeout_ms, wait_until="domcontentloaded"
+            )
 
             # Scroll to trigger lazy content before capturing the DOM.
             scroll = getattr(page, "evaluate", None)
@@ -410,13 +451,16 @@ class PlaywrightBrowserBackend:
                     pass
             html = page.content()
             final_url = str(getattr(page, "url", None) or url)
-            return RenderCapture(html=str(html), final_url=final_url)
+            status = int(getattr(response, "status", 200) or 200)
+            return RenderCapture(
+                html=str(html), final_url=final_url, status=status
+            )
         finally:
             context.close()
 
     @property
     def rss_bytes(self) -> int:
-        return _process_rss_bytes(_browser_pid(self._browser))
+        return _process_tree_rss_bytes(_browser_pid(self._browser))
 
     def close(self) -> None:
         browser = self._browser
@@ -458,10 +502,6 @@ class RenderWorker:
         self._backend: BrowserBackend | None = None
         self.stats = WorkerStats()
         self.pages_since_launch = 0
-
-    @property
-    def has_browser(self) -> bool:
-        return self._backend is not None
 
     def _start(self) -> BrowserBackend:
         backend = self._backend_factory()
@@ -558,7 +598,8 @@ class RenderPool:
             url=url,
             final_url=capture.final_url,
             html=capture.html,
-            renderer_version=self.workers[0].config.renderer_version,
+            renderer_version=worker.config.renderer_version,
+            status=capture.status,
         )
 
     @property
@@ -611,6 +652,7 @@ class Renderer:
                 final_url=capture.final_url,
                 html=capture.html,
                 renderer_version=self.config.renderer_version,
+                status=capture.status,
             )
         else:
             if self._pool is None:

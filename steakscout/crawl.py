@@ -971,13 +971,14 @@ def _record_rendered_page(
     label: str,
     html: str,
     renderer_version: str,
+    http_status: int = 200,
 ) -> None:
     """Record a rendered DOM in place of the static page for the same URL."""
     body_sha = hashlib.sha256(html.encode("utf-8")).hexdigest()
     entry = {
         "url": url,
         "label": label,
-        "http_status": 200,
+        "http_status": http_status,
         "sha256": body_sha,
         "source_kind": "browser",
         "renderer_version": renderer_version,
@@ -1345,7 +1346,6 @@ def _crawl_venue(
         stats_images = 0
         caps_hit: list[str] = []
         render_attempted = False
-        render_succeeded = False
         static_content_seen = False
         render_candidate: _RenderCandidate | None = None
         render_failure: str | None = None
@@ -1869,11 +1869,17 @@ def _crawl_venue(
                 try:
                     if renderer is None:
                         raise SteakScoutError("No browser renderer configured")
-                    render_started = time.perf_counter()
+                    limiter.wait(candidate.url)
                     rendered = renderer.render(candidate.url, as_of=as_of)
-                    run_budget.browser_ms += round(
-                        (time.perf_counter() - render_started) * 1000
-                    )
+                    if (
+                        rendered.final_url
+                        and domain_key(rendered.final_url)
+                        != domain_key(candidate.url)
+                    ):
+                        raise SteakScoutError(
+                            "Cross-domain render redirect rejected: "
+                            f"{candidate.url} -> {rendered.final_url}"
+                        )
                 except OfflineNetworkError:
                     raise
                 except Exception as exc:
@@ -1890,8 +1896,18 @@ def _crawl_venue(
                             last_error=render_failure,
                         )
                 else:
-                    render_succeeded = True
                     rendered_html = rendered.html
+                    if _is_soft_404(rendered_html):
+                        mark_link_failed(
+                            _frontier_item(
+                                candidate.url,
+                                candidate.anchor,
+                                candidate.score,
+                                kind=candidate.kind,
+                            ),
+                            status=404,
+                        )
+                        break
                     _record_rendered_page(
                         scratch_dir,
                         pages,
@@ -1899,6 +1915,7 @@ def _crawl_venue(
                         label=candidate.label,
                         html=rendered_html,
                         renderer_version=config.renderer_version,
+                        http_status=rendered.status,
                     )
                     rendered_specials = extract_specials_from_html(
                         rendered_html,
@@ -1920,7 +1937,7 @@ def _crawl_venue(
                         if rendered_general:
                             general_found = True
                     rendered_response = PageResponse(
-                        status=200,
+                        status=rendered.status,
                         headers={"content-type": "text/html; charset=utf-8"},
                         body=rendered_html,
                     )
@@ -2036,8 +2053,6 @@ def _crawl_venue(
             "last_error": None,
             "blocked_reason": None,
             "http_status": home_response.status,
-            "rendered_with_browser": venue.rendered_with_browser
-            or render_succeeded,
             "content_hashes": content_hashes,
             "crawl_stats": CrawlStats(
                 html=stats_html,
@@ -2170,13 +2185,14 @@ def crawl(
     )
     crawled = 0
     try:
-        for venue in targets:
+        for index, venue in enumerate(targets):
             if run_budget.exhausted:
                 break
             if not has_min_free_disk(config):
-                venues[venue.id] = _defer_for_low_disk(
-                    venue, as_of=as_of
-                )
+                for pending in targets[index:]:
+                    venues[pending.id] = _defer_for_low_disk(
+                        pending, as_of=as_of
+                    )
                 break
             updated = _crawl_venue(
                 config,

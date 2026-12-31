@@ -34,10 +34,15 @@ def _crawl_pages(config: Config, venue_id: str) -> list[tuple[dict, str]]:
         if not isinstance(url, str):
             continue
         body: str | None = None
+        source_page = page
         if page.get("source_kind") == "browser":
             rendered = read_render_cache(config, url)
             if rendered is not None:
                 body = rendered.html
+            else:
+                # A missing/pruned render must never masquerade as browser
+                # evidence; fall back to the static body with its true kind.
+                source_page = {**page, "source_kind": "static_html"}
         if body is None:
             cache_file = page_cache_path(config, url)
             if not cache_file.exists():
@@ -50,7 +55,7 @@ def _crawl_pages(config: Config, venue_id: str) -> list[tuple[dict, str]]:
             if isinstance(candidate, str):
                 body = candidate
         if body is not None:
-            pages.append((page, body))
+            pages.append((source_page, body))
     return pages
 
 
@@ -69,8 +74,7 @@ def extract(
         if not pages:
             continue
         verified_at = venue.last_checked_at or as_of
-        specials: list[Special] = []
-        seen: set[tuple] = set()
+        merged: dict[tuple, Special] = {}
         for page, body in pages:
             label = str(page.get("label") or "Specials")
             raw_source_kind = page.get("source_kind")
@@ -88,10 +92,13 @@ def extract(
                 verified_at=verified_at,
             ):
                 key = special_identity_key(special)
-                if key in seen:
-                    continue
-                seen.add(key)
-                specials.append(special)
+                existing = merged.get(key)
+                if existing is None or SOURCE_BASE_CONFIDENCE.get(
+                    special.source_kind, 0.30
+                ) > SOURCE_BASE_CONFIDENCE.get(existing.source_kind, 0.30):
+                    # Higher-confidence source keeps provenance (SPEC §7.1.2).
+                    merged[key] = special
+        specials: list[Special] = list(merged.values())
 
         updates: dict = {}
         if specials:

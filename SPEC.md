@@ -1222,7 +1222,7 @@ python -m steakscout discover  --bbox S,W,N,E | --state VIC | --metro melbourne
                                [--brands-report] [--explain-exclusions]
 python -m steakscout plan      [--tier T1,T2] [--max-venues N]
 python -m steakscout crawl     [--max-venues N] [--max-browser-minutes M] [--max-bytes B]
-                               [--refresh] [--offline]
+                               [--refresh] [--refresh-render] [--offline]
 python -m steakscout extract   [--ruleset-version V]
 python -m steakscout derive    [--as-of YYYY-MM-DD]
 python -m steakscout publish   --out dist/ [--store local|pages]

@@ -143,6 +143,8 @@ class Config:
     max_html_bytes: int = 3 * 1024 * 1024
     max_pdf_bytes: int = 15 * 1024 * 1024
     max_image_bytes: int = 12 * 1024 * 1024
+    # Per-visit wall-clock cap (caps/resume); distinct from the per-page
+    # browser navigation timeout below.
     max_render_ms: int = 20_000
     min_domain_delay_seconds: float = MIN_DOMAIN_DELAY_SECONDS
     renderer_version: str = RENDERER_VERSION

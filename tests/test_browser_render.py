@@ -122,7 +122,6 @@ def test_ambiguous_static_signals_escalate_and_rendered_dom_feeds_extraction(
     crawl(config, offline=True, refresh=False, as_of=date(2026, 12, 21))
     venue = _get_venue(config)
     assert venue.crawl_result.value == "found"
-    assert venue.rendered_with_browser is True
     assert venue.crawl_stats.html == 1
     index = json.loads(
         (config.crawl_cache_dir / f"{venue.id}.json").read_text(encoding="utf-8")
@@ -147,7 +146,6 @@ def test_plain_page_without_signals_does_not_escalate(workspace: Path) -> None:
 
     crawl(config, offline=True, refresh=False, as_of=date(2026, 12, 21))
     venue = _get_venue(config)
-    assert venue.rendered_with_browser is False
     assert venue.crawl_result == CrawlResult.COMPLETE
     assert not config.render_cache_dir.exists()
 
@@ -166,7 +164,10 @@ def test_js_shell_escalates_without_static_text_signals(workspace: Path) -> None
 
     crawl(config, offline=True, refresh=False, as_of=date(2026, 12, 21))
     venue = _get_venue(config)
-    assert venue.rendered_with_browser is True
+    index = json.loads(
+        (config.crawl_cache_dir / f"{venue.id}.json").read_text(encoding="utf-8")
+    )
+    assert index["pages"][0]["source_kind"] == "browser"
     extract(config, as_of=date(2026, 12, 21))
     venue = _get_venue(config)
     assert [special.days for special in venue.specials] == [["thu"]]
@@ -197,10 +198,10 @@ def test_browser_escalation_is_attempted_at_most_once_per_venue(
 
     crawl(config, offline=True, refresh=False, as_of=date(2026, 12, 21))
     venue = _get_venue(config)
-    assert venue.rendered_with_browser is True
     index = json.loads(
         (config.crawl_cache_dir / f"{venue.id}.json").read_text(encoding="utf-8")
     )
+    assert index["pages"][0]["source_kind"] == "browser"
     by_url = {page["url"]: page for page in index["pages"]}
     assert by_url[HOME]["source_kind"] == "browser"
     assert by_url[specials_url]["source_kind"] == "static_html"
@@ -251,21 +252,30 @@ def test_low_scratch_disk_defers_venue_as_error_for_next_run(
         home,
         config_kwargs={"min_scratch_free_bytes": 10**18},
     )
+    first = _get_venue(config)
+    second = _venue("01J8Z6Q2M3N4P5R6S7T8V9W0B2").model_copy(
+        update={"website": "https://second.example/"}
+    )
+    write_venues(config, [first, second])
+    config.plan_queue_path.write_text(
+        json.dumps(
+            {"as_of": "2026-12-21", "venue_ids": [first.id, second.id]}
+        ),
+        encoding="utf-8",
+    )
 
     assert crawl(config, offline=True, refresh=False, as_of=date(2026, 12, 21)) == 0
-    venue = _get_venue(config)
-    assert venue.crawl_result == CrawlResult.ERROR
-    assert venue.evidence_status == EvidenceStatus.ERROR
-    assert venue.last_error == "scratch_free_space_low"
-    assert venue.next_check_at == date(2026, 12, 21)
-    assert venue.last_checked_at is None
-    assert venue.attempts == 0
+    for venue in read_venues(config).values():
+        assert venue.crawl_result == CrawlResult.ERROR
+        assert venue.evidence_status == EvidenceStatus.ERROR
+        assert venue.last_error == "scratch_free_space_low"
+        assert venue.next_check_at == date(2026, 12, 21)
+        assert venue.last_checked_at is None
+        assert venue.attempts == 0
     assert not (workspace / ".cache" / "http").exists()
 
 
-def test_offline_fixtures_cover_timeout_and_error_paths(
-    workspace: Path,
-) -> None:
+def test_render_failure_on_js_shell_records_error(workspace: Path) -> None:
     home = (
         "<html><head><script src='/app.js'></script></head>"
         "<body><div id='app'></div></body></html>"
@@ -587,3 +597,37 @@ def test_worker_recycles_browser_after_n_pages_or_excess_rss() -> None:
     assert rss_created[0].closed is True
     assert rss_worker.stats.recycles == 1
     rss_worker.close()
+
+
+def test_opening_hours_weekday_text_does_not_escalate(workspace: Path) -> None:
+    home = (
+        "<html><head><title>Home</title></head><body>"
+        "<h1>Taylors Lakes Hotel</h1>"
+        "<p>Opening hours: Monday - Sunday, 11am until late.</p>"
+        "</body></html>"
+    )
+    config = _prepare(workspace, home)
+
+    crawl(config, offline=True, refresh=False, as_of=date(2026, 12, 21))
+    venue = _get_venue(config)
+    assert venue.crawl_result == CrawlResult.COMPLETE
+    assert not config.render_cache_dir.exists()
+
+
+def test_missing_render_cache_falls_back_to_static_source_kind(
+    workspace: Path,
+) -> None:
+    home = (
+        "<html><body><h1>Steak Night</h1>"
+        "<p>Ask our team for details.</p></body></html>"
+    )
+    rendered = (
+        "<html><body><p>Every Tuesday night rump steak $25.</p></body></html>"
+    )
+    config = _prepare(workspace, home, renders={HOME: rendered})
+
+    crawl(config, offline=True, refresh=False, as_of=date(2026, 12, 21))
+    render_cache_path(config, HOME).unlink()
+    extract(config, as_of=date(2026, 12, 21))
+    venue = _get_venue(config)
+    assert venue.specials == []
