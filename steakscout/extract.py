@@ -57,7 +57,9 @@ def _crawl_pages(config: Config, venue_id: str) -> list[tuple[dict, str]]:
         body: str | None = None
         source_page = page
         if page.get("source_kind") == "browser":
-            rendered = read_render_cache(config, url)
+            rendered = read_render_cache(
+                config, url, relaxed_tls=bool(page.get("relaxed_tls"))
+            )
             if rendered is not None:
                 body = rendered.html
             else:
@@ -202,11 +204,14 @@ def extract(
                 updates["evidence_status"] = EvidenceStatus.UNKNOWN
                 updates["offer_confidence"] = None
         elif venue.crawl_result == CrawlResult.COMPLETE:
-            if (
-                "partial_block" in venue.quality_flags
-                and preserved_evidence
-            ):
-                updates = {}
+            if "partial_block" in venue.quality_flags:
+                if not preserved_evidence:
+                    # A high-priority uninspected page prevents a no-evidence
+                    # result from becoming no_steak/T5 (SPEC §8.1.1).
+                    updates["specials"] = []
+                    updates["evidence_status"] = EvidenceStatus.UNKNOWN
+                    updates["offer_confidence"] = None
+                # Otherwise keep the existing evidence unchanged.
             else:
                 updates["specials"] = []
                 updates["evidence_status"] = EvidenceStatus.NO_STEAK

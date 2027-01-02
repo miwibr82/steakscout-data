@@ -11,7 +11,7 @@ from .config import (
 from .models import CrawlResult, EvidenceStatus, Venue
 
 
-def _inferred_verified_date(venue: Venue) -> date | None:
+def inferred_verified_date(venue: Venue) -> date | None:
     if venue.last_verified_at is not None:
         return venue.last_verified_at
     if venue.specials:
@@ -20,15 +20,14 @@ def _inferred_verified_date(venue: Venue) -> date | None:
 
 
 def is_parked(venue: Venue, as_of: date) -> bool:
-    """True when a Venue's next check is a park interval, not a short retry."""
+    """True when a Venue's next check is a park/backoff wait, not due today."""
     if venue.next_check_at is None or venue.next_check_at <= as_of:
         return False
-    days_away = (venue.next_check_at - as_of).days
     if venue.crawl_result in {CrawlResult.BLOCKED, CrawlResult.ERROR}:
-        return (
-            venue.attempts > len(BLOCKED_BACKOFF_DAYS)
-            or days_away > 30
-        )
+        # Blocked/error backoff venues still get change-signal probes so a
+        # robots.txt change can wake them before the wait elapses.
+        return True
+    days_away = (venue.next_check_at - as_of).days
     if venue.crawl_result == CrawlResult.TRUNCATED:
         return venue.attempts >= 2 or days_away > 30
     return venue.check_tier.upper() in {"T1", "T5"} or days_away > 30
@@ -39,7 +38,7 @@ def is_stale(venue: Venue, as_of: date) -> bool:
     interval = TIER_INTERVAL_DAYS.get(venue.check_tier.upper())
     if not interval:
         return False
-    verified = _inferred_verified_date(venue)
+    verified = inferred_verified_date(venue)
     if verified is None:
         return False
     return (as_of - verified).days > interval * STALE_TIER_FACTOR

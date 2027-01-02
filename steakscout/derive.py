@@ -56,7 +56,18 @@ def derive(config: Config, *, as_of: date) -> int:
                 updated = _with_review_reason(
                     updated, "stale_evidence", present=True
                 )
-            venues[venue.id] = with_schedule(updated, as_of)
+            scheduled = with_schedule(updated, as_of)
+            # Honour a Retry-After date stored by crawl for rate-limited visits.
+            if (
+                updated.blocked_reason == "rate_limited"
+                and updated.next_check_at is not None
+                and scheduled.next_check_at is not None
+                and updated.next_check_at > scheduled.next_check_at
+            ):
+                scheduled = scheduled.model_copy(
+                    update={"next_check_at": updated.next_check_at}
+                )
+            venues[venue.id] = scheduled
             continue
 
         evidence = venue.evidence_status
@@ -67,6 +78,8 @@ def derive(config: Config, *, as_of: date) -> int:
                     PublicationState.UNPUBLISHED,
                 }:
                     publication_state = PublicationState.UNPUBLISHED
+                elif venue.publication_state == PublicationState.IN_REVIEW:
+                    publication_state = PublicationState.IN_REVIEW
                 else:
                     publication_state = PublicationState.DRAFT
                 updated = _with_review_reason(

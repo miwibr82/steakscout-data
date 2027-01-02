@@ -45,6 +45,7 @@ from .models import (
     PublicationState,
     Venue,
 )
+from .schedule import is_parked, wake_venue
 from .state import read_venues, update_run_record, write_venues
 from .taxonomy import (
     category_path_tokens,
@@ -536,6 +537,25 @@ def _merged_link_updates(
     }
 
 
+def _parked_website_change_next_check(
+    venue: Venue,
+    resolved_website: str | None,
+    *,
+    as_of: date,
+    exclusion_reason: ExclusionReason | None,
+) -> date | None:
+    if (
+        exclusion_reason is None
+        and venue.publication_state
+        not in {PublicationState.EXCLUDED, PublicationState.CLOSED}
+        and venue.website != resolved_website
+        and resolved_website is not None
+        and is_parked(venue, as_of)
+    ):
+        return wake_venue(venue, as_of).next_check_at
+    return None
+
+
 def _merged_id_updates(
     venue: Venue | None,
     row: OvertureRow,
@@ -605,16 +625,16 @@ def _venue_from_row(
             "missing_runs": 0,
         }
     )
-    if (
-        existing is not None
-        and exclusion_reason is None
-        and existing.publication_state
-        not in {PublicationState.EXCLUDED, PublicationState.CLOSED}
-        and existing.website != resolved_website
-        and resolved_website is not None
-    ):
+    if existing is not None:
         # A new/changed website URL or domain wakes a parked Venue (SPEC §8.3).
-        updates["next_check_at"] = as_of
+        wake_date = _parked_website_change_next_check(
+            existing,
+            resolved_website,
+            as_of=as_of,
+            exclusion_reason=exclusion_reason,
+        )
+        if wake_date is not None:
+            updates["next_check_at"] = wake_date
     quality_flags = set(existing.quality_flags if existing is not None else [])
     if resolution is not None:
         quality_flags -= _GEO_QUALITY_FLAGS
@@ -675,14 +695,14 @@ def _merge_losing_row_into_venue(
         "website": resolved_website,
         "missing_runs": 0,
     }
-    if (
-        exclusion_reason is None
-        and venue.publication_state
-        not in {PublicationState.EXCLUDED, PublicationState.CLOSED}
-        and venue.website != resolved_website
-        and resolved_website is not None
-    ):
-        updates["next_check_at"] = as_of
+    wake_date = _parked_website_change_next_check(
+        venue,
+        resolved_website,
+        as_of=as_of,
+        exclusion_reason=exclusion_reason,
+    )
+    if wake_date is not None:
+        updates["next_check_at"] = wake_date
     if (
         venue.publication_state in {PublicationState.EXCLUDED, PublicationState.CLOSED}
         and exclusion_reason is None

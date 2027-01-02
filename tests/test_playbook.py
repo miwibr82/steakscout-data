@@ -404,12 +404,159 @@ def test_429_honours_retry_after_raises_delay_and_persists_to_error(
     assert third.attempts == 3
 
 
-def test_domain_delay_raise_after_rate_limit() -> None:
-    limiter = DomainDelay(1.0)
-    limiter.raise_delay(30.0)
-    assert limiter.min_delay_seconds == 30.0
-    limiter.raise_delay(None)
-    assert limiter.min_delay_seconds == 60.0
+def test_domain_delay_raise_after_rate_limit_is_per_domain() -> None:
+    clock = [0.0]
+    slept: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        clock[0] += seconds
+
+    limiter = DomainDelay(1.0, clock=lambda: clock[0], sleep=sleep)
+    limiter.raise_delay("https://a.example/", 2.0)
+    limiter.wait("https://a.example/")
+    assert limiter.wait("https://a.example/menu") == pytest.approx(2.0)
+    # Another domain keeps the original minimum delay.
+    limiter.wait("https://b.example/")
+    clock[0] += 1.0
+    assert limiter.wait("https://b.example/menu") == 0.0
+    assert slept[0] == pytest.approx(2.0)
+
+
+def test_derive_preserves_retry_after_date_for_rate_limited(
+    workspace: Path,
+) -> None:
+    config = _prepare(
+        workspace,
+        home={
+            "status": 429,
+            "headers": {"retry-after": "172800"},
+            "body": "Too many requests",
+        },
+    )
+    crawl(config, offline=True, refresh=False, as_of=AS_OF)
+    assert _get_venue(config).next_check_at == date(2026, 12, 23)
+
+    derive(config, as_of=AS_OF)
+    venue = _get_venue(config)
+    assert venue.next_check_at == date(2026, 12, 23)
+    assert venue.blocked_reason == "rate_limited"
+
+
+def test_partial_block_without_prior_evidence_stays_unknown(
+    workspace: Path,
+) -> None:
+    menu_url = f"{HOME}menu"
+    config = _prepare(
+        workspace,
+        home=_html("<a href='/menu'>Dinner Menu</a>"),
+        pages={
+            menu_url: {
+                "status": 403,
+                "headers": {"content-type": "text/html"},
+                "body": "Forbidden",
+            }
+        },
+    )
+    crawl(config, offline=True, refresh=False, as_of=AS_OF)
+    extract(config, as_of=AS_OF)
+    venue = _get_venue(config)
+    assert "partial_block" in venue.quality_flags
+    assert venue.evidence_status == EvidenceStatus.UNKNOWN
+    assert venue.evidence_status != EvidenceStatus.NO_STEAK
+
+    derive(config, as_of=AS_OF)
+    derived = _get_venue(config)
+    assert derived.check_tier != "T5"
+    assert derived.publication_state != PublicationState.PUBLISHED
+
+
+def test_subpage_403_uses_one_browser_fallback(workspace: Path) -> None:
+    menu_url = f"{HOME}menu"
+    config = _prepare(
+        workspace,
+        home=_html("<a href='/menu'>Dinner Menu</a>"),
+        pages={
+            menu_url: {
+                "status": 403,
+                "headers": {"content-type": "text/html"},
+                "body": "Forbidden",
+            }
+        },
+        renders={
+            menu_url: {
+                "status": 200,
+                "html": (
+                    "<html><body><p>Every Tuesday night rump steak $25."
+                    "</p></body></html>"
+                ),
+            }
+        },
+    )
+    crawl(config, offline=True, refresh=False, as_of=AS_OF)
+    venue = _get_venue(config)
+    assert venue.crawl_result == CrawlResult.FOUND
+    index = json.loads(
+        (config.crawl_cache_dir / f"{venue.id}.json").read_text("utf-8")
+    )
+    by_url = {page["url"]: page for page in index["pages"]}
+    assert by_url[menu_url]["source_kind"] == "browser"
+    extract(config, as_of=AS_OF)
+    assert _get_venue(config).evidence_status == EvidenceStatus.STEAK_NIGHT
+
+
+def test_recaptcha_widget_on_normal_page_is_not_a_captcha_interstitial(
+    workspace: Path,
+) -> None:
+    body = (
+        "<form><div class='g-recaptcha' data-sitekey='x'></div></form>"
+        "<p>" + ("Welcome to our pub. " * 100) + "</p>"
+    )
+    config = _prepare(workspace, home=_html(body))
+    crawl(config, offline=True, refresh=False, as_of=AS_OF)
+    venue = _get_venue(config)
+    assert venue.crawl_result == CrawlResult.COMPLETE
+    assert venue.blocked_reason is None
+
+
+def test_second_truncation_queues_crawl_truncated_review_reason(
+    workspace: Path,
+) -> None:
+    links = "".join(
+        f"<a href='/offers/page-{index}'>Offers Page {index}</a>"
+        for index in range(1, 21)
+    )
+    pages = {
+        f"{HOME}offers/page-{index}": _html(f"<p>Offers {index}</p>")
+        for index in range(1, 21)
+    }
+    config = _prepare(workspace, home=_html(links), pages=pages)
+    crawl(config, offline=True, refresh=False, as_of=AS_OF)
+    first = _get_venue(config)
+    assert first.crawl_result == CrawlResult.TRUNCATED
+    assert "crawl_truncated" not in first.review_reasons
+
+    crawl(config, offline=True, refresh=False, as_of=date(2026, 12, 22))
+    second = _get_venue(config)
+    assert second.crawl_result == CrawlResult.TRUNCATED
+    assert second.attempts == 2
+    assert "crawl_truncated" in second.review_reasons
+
+
+def test_stale_in_review_venue_stays_in_review(workspace: Path) -> None:
+    venue = _venue(
+        evidence_status=EvidenceStatus.STEAK_NIGHT,
+        publication_state=PublicationState.IN_REVIEW,
+        check_tier="T3",
+        last_checked_at=AS_OF,
+        last_verified_at=AS_OF,
+        specials=[_special(AS_OF)],
+    )
+    config = _prepare(workspace, venue=venue)
+    derive(config, as_of=date(2027, 1, 20))
+    stored = _get_venue(config)
+    assert stored.publication_state == PublicationState.IN_REVIEW
+    assert "stale_evidence" in stored.review_reasons
 
 
 def test_dns_failure_tries_www_and_scheme_variants_once(workspace: Path) -> None:
@@ -497,6 +644,15 @@ def test_tls_error_retries_in_browser_with_relaxed_certificates_only(
         (config.crawl_cache_dir / f"{venue.id}.json").read_text("utf-8")
     )
     assert index["pages"][0]["source_kind"] == "browser"
+    assert index["pages"][0]["relaxed_tls"] is True
+    extract(config, as_of=AS_OF)
+    extracted = _get_venue(config)
+    assert extracted.evidence_status == EvidenceStatus.STEAK_NIGHT
+    assert [special.days for special in extracted.specials] == [["thu"]]
+    # Relaxed TLS captures are not served from the ordinary render cache key.
+    from steakscout.render import read_render_cache
+
+    assert read_render_cache(config, HOME) is None
 
 
 def test_static_timeout_retries_once_with_doubled_timeout(

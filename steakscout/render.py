@@ -175,17 +175,24 @@ def _safe_version(version: str) -> str:
     return cleaned or "renderer"
 
 
-def render_cache_path(config: Config, url: str) -> Path:
+def render_cache_path(
+    config: Config, url: str, *, relaxed_tls: bool = False
+) -> Path:
     """Render cache key: URL hash + renderer version (SPEC §8.6)."""
-    return (
+    base = (
         config.render_cache_dir
         / _safe_version(config.renderer_version)
         / f"{_url_hash(url)}.json"
     )
+    if relaxed_tls:
+        return base.with_name(f"{base.stem}.relaxed-tls.json")
+    return base
 
 
-def read_render_cache(config: Config, url: str) -> RenderResult | None:
-    path = render_cache_path(config, url)
+def read_render_cache(
+    config: Config, url: str, *, relaxed_tls: bool = False
+) -> RenderResult | None:
+    path = render_cache_path(config, url, relaxed_tls=relaxed_tls)
     if not path.exists():
         return None
     try:
@@ -213,8 +220,9 @@ def write_render_cache(
     result: RenderResult,
     *,
     as_of: date | None = None,
+    relaxed_tls: bool = False,
 ) -> Path:
-    path = render_cache_path(config, result.url)
+    path = render_cache_path(config, result.url, relaxed_tls=relaxed_tls)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "url": result.url,
@@ -259,9 +267,9 @@ class FixtureRenderer:
         if not isinstance(entry, dict):
             raise SteakScoutError("Render fixture entry must be a JSON object")
         if entry.get("error"):
-            from .crawl import _exception_for_fixture_error
+            from .errors import exception_for_fixture_error
 
-            raise _exception_for_fixture_error(str(entry["error"]))
+            raise exception_for_fixture_error(str(entry["error"]))
         body = entry.get("html")
         if body is None:
             body = entry.get("body")
@@ -708,7 +716,14 @@ class Renderer:
                 ignore_https_errors=ignore_https_errors,
             )
         self.pages_rendered += 1
-        write_render_cache(self.config, result, as_of=as_of)
+        # Relaxed-TLS captures live under a separate cache key so ordinary
+        # renders never serve them (SPEC §6.2.1).
+        write_render_cache(
+            self.config,
+            result,
+            as_of=as_of,
+            relaxed_tls=ignore_https_errors,
+        )
         return result
 
     def close(self) -> None:
