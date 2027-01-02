@@ -38,6 +38,7 @@ from .identity import (
     normalise_state_code,
     phones_match,
 )
+from .llm import LLM_NAME_PLAUSIBLE_MIN_CONFIDENCE, LlmTriage, get_llm_triage
 from .models import (
     AppCategory,
     ExclusionReason,
@@ -931,6 +932,8 @@ def discover(
     refresh: bool = False,
     as_of: date,
     offline: bool = False,
+    refresh_llm: bool = False,
+    llm: LlmTriage | None = None,
 ) -> int:
     """Turn Overture Candidates in the selected extract into Venues or tombstones."""
     started_at = time.perf_counter()
@@ -947,6 +950,9 @@ def discover(
     )
     brand_rules = load_brand_rules(config)
     geo_resolver: GeoResolver = load_geo_resolver(config)
+    active_llm = get_llm_triage(
+        config, llm=llm, offline=offline, refresh_llm=refresh_llm
+    )
     all_venues = read_venues(config)
 
     current_row_ids = {row.overture_id for row in rows}
@@ -972,6 +978,41 @@ def discover(
             national_bounds=config.national_bounds,
             brand_match=brand_match,
         )
+        existing_id = id_to_venue.get(row.overture_id)
+        existing = all_venues.get(existing_id) if existing_id else None
+        prior_plausible = (
+            existing is not None
+            and existing.name == row.name
+            and existing.llm_name_plausible is True
+        )
+        llm_plausibility_checked = False
+        llm_name_plausible: bool | None = None
+        if reason == ExclusionReason.NAME_NO_SIGNAL:
+            assessment = active_llm.assess_name_plausibility(
+                row.name,
+                category=category.value,
+                basic_category=row.basic_category,
+                category_primary=row.category_primary,
+                category_path=", ".join(
+                    category_path_tokens(row.category_path)
+                ),
+            )
+            if assessment is not None:
+                llm_plausibility_checked = True
+                llm_name_plausible = assessment.plausible
+                if (
+                    assessment.plausible
+                    and assessment.confidence
+                    >= LLM_NAME_PLAUSIBLE_MIN_CONFIDENCE
+                ):
+                    reason = None
+            elif prior_plausible:
+                # Persisted LLM plausibility keeps an admitted Venue stable
+                # on later tokenless runs; deterministic rules still govern
+                # all other candidates.
+                llm_plausibility_checked = True
+                llm_name_plausible = True
+                reason = None
         resolution: AddressResolution | None = None
         if reason is None:
             assert row.lat is not None and row.lon is not None
@@ -989,8 +1030,6 @@ def discover(
             row.name, address["suburb"], address["postcode"]
         )
 
-        existing_id = id_to_venue.get(row.overture_id)
-        existing = all_venues.get(existing_id) if existing_id else None
         if existing is not None:
             if existing.overture_id == row.overture_id:
                 venue = _venue_from_row(
@@ -1088,6 +1127,13 @@ def discover(
                         resolution=resolution,
                     )
 
+        if llm_plausibility_checked:
+            venue = venue.model_copy(
+                update={"llm_name_plausible": llm_name_plausible}
+            )
+        elif venue.llm_name_plausible is not None:
+            venue = venue.model_copy(update={"llm_name_plausible": None})
+
         all_venues[venue.id] = venue
         for overture_id in _venue_overture_ids(venue):
             id_to_venue[overture_id] = venue.id
@@ -1154,5 +1200,10 @@ def discover(
         as_of=as_of,
         stage="discover",
         duration_ms=(time.perf_counter() - started_at) * 1000,
+        budget={
+            "llm_calls": active_llm.stats["calls"],
+            "llm_cache_hits": active_llm.stats["cache_hits"],
+            "llm_failures": active_llm.stats["failures"],
+        },
     )
     return len(discovered_ids)

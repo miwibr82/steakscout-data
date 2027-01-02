@@ -110,6 +110,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     discover_parser.add_argument("--brands-report", action="store_true")
     discover_parser.add_argument("--explain-exclusions", action="store_true")
+    discover_parser.add_argument(
+        "--refresh-llm",
+        action="store_true",
+        help="Invalidate the optional Workers AI triage cache for this run",
+    )
     _add_common(discover_parser)
 
     plan_parser = subparsers.add_parser("plan", help="Build the crawl queue")
@@ -126,6 +131,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--refresh-render",
         action="store_true",
         help="Invalidate the render cache for this run",
+    )
+    crawl_parser.add_argument(
+        "--refresh-llm",
+        action="store_true",
+        help="Invalidate the optional Workers AI triage cache for this run",
     )
     _add_common(crawl_parser)
 
@@ -180,6 +190,7 @@ def _cmd_discover(config: Config, args: argparse.Namespace) -> int:
         refresh=args.refresh_overture,
         as_of=as_of,
         offline=args.offline,
+        refresh_llm=args.refresh_llm,
     )
     print(f"discover: {count} venue(s) discovered")
     if args.brands_report or args.explain_exclusions:
@@ -233,6 +244,7 @@ def _cmd_crawl(config: Config, args: argparse.Namespace) -> int:
         max_browser_minutes=args.max_browser_minutes,
         max_bytes=args.max_bytes,
         refresh_render=args.refresh_render,
+        refresh_llm=args.refresh_llm,
     )
     print(f"crawl: {count} venue(s) crawled")
     return 0

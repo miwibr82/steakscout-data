@@ -24,6 +24,12 @@ RENDER_RECYCLE_PAGES = 25
 RENDER_MAX_RSS_BYTES = int(1.5 * 1024 * 1024 * 1024)
 MIN_SCRATCH_FREE_BYTES = 2 * 1024 * 1024 * 1024
 
+# Optional Workers AI triage (SPEC §6.4, §8.6; issue #11).
+DEFAULT_LLM_MODEL = "@cf/meta/llama-3.1-8b-instruct-fp8-fast"
+DEFAULT_LLM_BASE_URL = "https://api.cloudflare.com/client/v4"
+DEFAULT_LLM_MAX_CALLS = 25
+DEFAULT_LLM_TIMEOUT_SECONDS = 15.0
+
 # Manifest order is [south, west, north, east] per SPEC §11.2.
 NATIONAL_BOUNDS = (-43.7, 112.9, -10.6, 153.6)
 TRIAL_BBOX = (-37.82, 144.75, -37.65, 144.99)
@@ -158,6 +164,15 @@ class Config:
     render_recycle_pages: int = RENDER_RECYCLE_PAGES
     render_max_rss_bytes: int = RENDER_MAX_RSS_BYTES
     min_scratch_free_bytes: int = MIN_SCRATCH_FREE_BYTES
+    # Optional Workers AI triage (SPEC §6.4, §8.6). Credentials fall back to
+    # CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_AI_TOKEN; without both, the pipeline
+    # stays rules-only.
+    llm_account_id: str | None = None
+    llm_api_token: str | None = None
+    llm_model: str = DEFAULT_LLM_MODEL
+    llm_base_url: str = DEFAULT_LLM_BASE_URL
+    llm_max_calls: int = DEFAULT_LLM_MAX_CALLS
+    llm_timeout_seconds: float = DEFAULT_LLM_TIMEOUT_SECONDS
 
     @classmethod
     def for_workspace(cls, root: Path | str = ".") -> "Config":
@@ -233,6 +248,14 @@ class Config:
     @property
     def render_fixture(self) -> Path:
         return self.fixtures_dir / "render" / "responses.json"
+
+    @property
+    def llm_cache_dir(self) -> Path:
+        return self.cache_dir / "llm"
+
+    @property
+    def llm_fixture(self) -> Path:
+        return self.fixtures_dir / "llm" / "responses.json"
 
     @property
     def scratch_root(self) -> Path:
