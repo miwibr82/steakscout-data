@@ -22,11 +22,12 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Protocol, Sequence
+from typing import Any, Protocol, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from .config import Config
+from .models import LlmClassification
 
 # Conservative thresholds: an LLM may only steer ambiguous triage.
 LLM_SKIP_BROWSER_MIN_CONFIDENCE = 0.70
@@ -35,20 +36,13 @@ LLM_NAME_PLAUSIBLE_MIN_CONFIDENCE = 0.60
 MAX_PROMPT_TEXT_CHARS = 4000
 MAX_PROMPT_CONSEQUENCE_CHARS = 200
 
-Classification = Literal[
-    "steak_night",
-    "steak_general",
-    "not_steak",
-    "uncertain",
-]
-
 
 class AmbiguousClassification(BaseModel):
     """Validated JSON-mode response for ambiguous page text classification."""
 
     model_config = ConfigDict(extra="forbid")
 
-    classification: Classification
+    classification: LlmClassification
     confidence: float = Field(ge=0.0, le=1.0)
     reason: str = Field(max_length=200)
 
@@ -214,8 +208,8 @@ def _parse_envelope(body: Any) -> Any:
 class FixtureLlmTransport:
     """Offline transport backed by recorded fixtures/llm/responses.json.
 
-    Entries are keyed by prompt hash (or ``<model>:<prompt_hash>``) and hold
-    either ``{"status": 200, "body": <Workers AI envelope>}`` or the convenient
+    Entries are keyed by ``<model>:<prompt_hash>`` and hold either
+    ``{"status": 200, "body": <Workers AI envelope>}`` or the convenient
     ``{"status": 200, "response": <JSON-mode object>}``. A missing entry or
     missing fixture degrades to rules-only rather than failing the run.
     """
@@ -236,8 +230,6 @@ class FixtureLlmTransport:
 
     def run(self, request: LlmRequest) -> LlmHttpResponse:
         entry = self._responses.get(f"{request.model}:{request.prompt_hash}")
-        if entry is None:
-            entry = self._responses.get(request.prompt_hash)
         if entry is None:
             return LlmHttpResponse(
                 status=404,
@@ -430,12 +422,7 @@ class LlmTriage:
         cache_path = llm_cache_path(
             self.config, model=self.model, prompt_hash_value=digest
         )
-        if self.refresh_llm:
-            try:
-                cache_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        else:
+        if not self.refresh_llm:
             cached = self._read_cache(cache_path, target, digest)
             if cached is not None:
                 self.cache_hits += 1
@@ -487,3 +474,16 @@ class LlmTriage:
             # Cache write failure must not break the optional triage path.
             pass
         return validated
+
+
+def get_llm_triage(
+    config: Config,
+    *,
+    llm: LlmTriage | None = None,
+    offline: bool = False,
+    refresh_llm: bool = False,
+) -> LlmTriage:
+    """Return the injected triage client or build one for this stage run."""
+    if llm is not None:
+        return llm
+    return LlmTriage(config, offline=offline, refresh_llm=refresh_llm)

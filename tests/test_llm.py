@@ -6,9 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from steakscout.config import Config
+from steakscout.config import DEFAULT_LLM_MODEL, Config
 from steakscout.crawl import crawl
-from steakscout.derive import derive
 from steakscout.extract import extract
 from steakscout.llm import (
     AmbiguousClassification,
@@ -38,6 +37,10 @@ HOME = "https://www.taylorslakeshotel.com.au/"
 
 def _envelope(response: object) -> dict:
     return {"success": True, "result": {"response": response}}
+
+
+def _fixture_key(prompt: str, model: str = DEFAULT_LLM_MODEL) -> str:
+    return f"{model}:{prompt_hash(prompt)}"
 
 
 def _write_llm_fixture(workspace: Path, responses: dict) -> Path:
@@ -107,7 +110,7 @@ def test_llm_offline_fixture_still_requires_credentials(tmp_path: Path) -> None:
     _write_llm_fixture(
         tmp_path,
         {
-            prompt_hash(prompt): {
+            _fixture_key(prompt): {
                 "response": {
                     "classification": "steak_night",
                     "confidence": 0.9,
@@ -388,7 +391,7 @@ def _ambiguous_workspace(
     )
     fixtures: dict = {}
     if llm_response is not None:
-        fixtures[prompt_hash(prompt)] = {"response": llm_response}
+        fixtures[_fixture_key(prompt)] = {"response": llm_response}
         _write_llm_fixture(workspace, fixtures)
 
     config = Config(
@@ -445,7 +448,7 @@ def test_crawl_uses_cached_llm_triage_and_refresh_llm_invalidates(
     _write_llm_fixture(
         workspace,
         {
-            prompt_hash(info["prompt"]): {
+            _fixture_key(info["prompt"]): {
                 "response": {
                     "classification": "steak_night",
                     "confidence": 0.9,
@@ -498,7 +501,7 @@ def test_crawl_refresh_llm_flag_invalidates_via_cli(
     _write_llm_fixture(
         workspace,
         {
-            prompt_hash(info["prompt"]): {
+            _fixture_key(info["prompt"]): {
                 "response": {
                     "classification": "steak_night",
                     "confidence": 0.9,
@@ -521,10 +524,10 @@ def test_crawl_refresh_llm_flag_invalidates_via_cli(
 
 def test_crawl_falls_back_to_rules_only_when_llm_fails(workspace: Path) -> None:
     config, info = _ambiguous_workspace(workspace, llm_response=None)
-    prompt_digest = prompt_hash(info["prompt"])
+    fixture_key = _fixture_key(info["prompt"])
     _write_llm_fixture(
         workspace,
-        {prompt_digest: {"status": 500, "body": {"success": False}}},
+        {fixture_key: {"status": 500, "body": {"success": False}}},
     )
 
     crawl(config, offline=True, refresh=False, as_of=date(2026, 12, 21))
@@ -565,7 +568,7 @@ def test_discover_uses_llm_name_plausibility_for_ambiguous_candidates(
     _write_llm_fixture(
         workspace,
         {
-            prompt_hash(prompt): {
+            _fixture_key(prompt): {
                 "response": {
                     "plausible": True,
                     "confidence": 0.9,
@@ -618,7 +621,7 @@ def test_discover_tokenless_run_skips_llm_and_keeps_rules_only_exclusion(
     _write_llm_fixture(
         workspace,
         {
-            prompt_hash(prompt): {
+            _fixture_key(prompt): {
                 "response": {
                     "plausible": True,
                     "confidence": 0.9,
@@ -641,11 +644,144 @@ def test_discover_tokenless_run_skips_llm_and_keeps_rules_only_exclusion(
     assert not config.llm_cache_dir.exists()
 
 
-def test_derive_generates_cached_review_summary_with_refresh(
+def test_llm_refresh_failure_preserves_previous_cached_result(
+    tmp_path: Path,
+) -> None:
+    config = _configured_config(tmp_path)
+    first = LlmTriage(
+        config,
+        offline=False,
+        transport=_FakeTransport(
+            [
+                _envelope(
+                    {
+                        "classification": "uncertain",
+                        "confidence": 0.4,
+                        "reason": "cached",
+                    }
+                )
+            ]
+        ),
+        env={},
+    )
+    result = first.classify_ambiguous_text("Cache me")
+    assert result is not None and result.reason == "cached"
+
+    refreshed = LlmTriage(
+        config,
+        offline=False,
+        refresh_llm=True,
+        transport=_FakeTransport(error=TimeoutError("timed out")),
+        env={},
+    )
+    assert refreshed.classify_ambiguous_text("Cache me") is None
+
+    cached = LlmTriage(
+        config,
+        offline=False,
+        transport=_FakeTransport(error=AssertionError("must use cache")),
+        env={},
+    )
+    reused = cached.classify_ambiguous_text("Cache me")
+    assert reused is not None and reused.reason == "cached"
+    assert cached.calls_made == 0
+    assert cached.cache_hits == 1
+
+
+def test_discover_llm_admitted_name_stays_admitted_when_tokenless(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CLOUDFLARE_ACCOUNT_ID", raising=False)
+    monkeypatch.delenv("CLOUDFLARE_AI_TOKEN", raising=False)
+    _write_overture_rows(
+        workspace,
+        [
+            _base_row(
+                overture_id="08f2f6f6-0000-7000-8000-000000000203",
+                name="Corner Kitchen",
+                basic_category="restaurant",
+                category_primary="restaurant",
+                category_path=["food_and_drink", "restaurant"],
+            )
+        ],
+    )
+    prompt = name_plausibility_prompt(
+        "Corner Kitchen",
+        category="restaurant",
+        basic_category="restaurant",
+        category_primary="restaurant",
+        category_path="food_and_drink, restaurant",
+    )
+    _write_llm_fixture(
+        workspace,
+        {
+            _fixture_key(prompt): {
+                "response": {
+                    "plausible": True,
+                    "confidence": 0.9,
+                    "reason": "bistro menu likely includes steak",
+                }
+            }
+        },
+    )
+    configured = Config(
+        root=workspace,
+        llm_account_id="account-123",
+        llm_api_token="test-token",
+    )
+    discover(
+        configured,
+        bbox=GLOBAL_BBOX,
+        as_of=date(2026, 12, 21),
+        offline=True,
+    )
+    admitted = next(iter(read_venues(configured).values()))
+    assert admitted.exclusion_reason is None
+    assert admitted.llm_name_plausible is True
+
+    tokenless = Config(root=workspace)
+    discover(
+        tokenless,
+        bbox=GLOBAL_BBOX,
+        as_of=date(2026, 12, 21),
+        offline=True,
+    )
+    still_admitted = next(iter(read_venues(tokenless).values()))
+    assert still_admitted.exclusion_reason is None
+    assert still_admitted.llm_name_plausible is True
+    assert still_admitted.publication_state.value == "draft"
+
+
+def test_crawl_generates_cached_review_summary_with_refresh(
     workspace: Path,
 ) -> None:
+    home_html = (
+        "<html><body><h1>Taylors Lakes Hotel</h1>"
+        "<p>Your local pub in Taylors Lakes.</p></body></html>"
+    )
+    http_dir = workspace / "fixtures" / "http"
+    http_dir.mkdir(parents=True, exist_ok=True)
+    (http_dir / "home.html").write_text(home_html, encoding="utf-8")
+    (http_dir / "responses.json").write_text(
+        json.dumps(
+            {
+                f"{HOME}robots.txt": {
+                    "status": 200,
+                    "headers": {"content-type": "text/plain"},
+                    "body": "User-agent: *\nAllow: /\n",
+                },
+                HOME: {
+                    "status": 200,
+                    "headers": {"content-type": "text/html; charset=utf-8"},
+                    "body_file": "home.html",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
     config = Config(
         root=workspace,
+        min_domain_delay_seconds=0.0,
         llm_account_id="account-123",
         llm_api_token="test-token",
     )
@@ -662,49 +798,55 @@ def test_derive_generates_cached_review_summary_with_refresh(
         state="VIC",
         website=HOME,
         evidence_status=EvidenceStatus.UNKNOWN,
-        review_reasons=["pdf_unreadable"],
+        review_reasons=["manual_check_requested"],
         first_seen_at=date(2026, 12, 21),
     )
     write_venues(config, [venue])
+    config.plan_queue_path.parent.mkdir(parents=True, exist_ok=True)
+    config.plan_queue_path.write_text(
+        json.dumps({"as_of": "2026-12-21", "venue_ids": [venue.id]}),
+        encoding="utf-8",
+    )
     prompt = review_summary_prompt(
         name="Taylors Lakes Hotel",
         website=HOME,
         evidence_status="unknown",
-        review_reasons=["pdf_unreadable"],
+        review_reasons=["manual_check_requested"],
         evidence_urls=[HOME],
     )
     _write_llm_fixture(
         workspace,
         {
-            prompt_hash(prompt): {
-                "response": {"summary": "Menu PDF unreadable; needs review."}
+            _fixture_key(prompt): {
+                "response": {"summary": "Manual review requested for venue."}
             }
         },
     )
 
-    derive(config, as_of=date(2026, 12, 21), offline=True)
+    crawl(config, offline=True, refresh=False, as_of=date(2026, 12, 21))
     updated = read_venues(config)[venue.id]
-    assert updated.review_summary == "Menu PDF unreadable; needs review."
+    assert updated.review_summary == "Manual review requested for venue."
     assert updated.publication_state.value == "draft"
 
     _write_llm_fixture(
         workspace,
         {
-            prompt_hash(prompt): {
+            _fixture_key(prompt): {
                 "response": {"summary": "Updated one-line review summary."}
             }
         },
     )
-    derive(config, as_of=date(2026, 12, 21), offline=True)
+    crawl(config, offline=True, refresh=False, as_of=date(2026, 12, 21))
     assert read_venues(config)[venue.id].review_summary == (
-        "Menu PDF unreadable; needs review."
+        "Manual review requested for venue."
     )
 
-    derive(
+    crawl(
         config,
-        as_of=date(2026, 12, 21),
         offline=True,
+        refresh=False,
         refresh_llm=True,
+        as_of=date(2026, 12, 21),
     )
     assert read_venues(config)[venue.id].review_summary == (
         "Updated one-line review summary."

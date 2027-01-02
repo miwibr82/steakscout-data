@@ -38,7 +38,7 @@ from .identity import (
     normalise_state_code,
     phones_match,
 )
-from .llm import LLM_NAME_PLAUSIBLE_MIN_CONFIDENCE, LlmTriage
+from .llm import LLM_NAME_PLAUSIBLE_MIN_CONFIDENCE, LlmTriage, get_llm_triage
 from .models import (
     AppCategory,
     ExclusionReason,
@@ -950,8 +950,8 @@ def discover(
     )
     brand_rules = load_brand_rules(config)
     geo_resolver: GeoResolver = load_geo_resolver(config)
-    active_llm = llm or LlmTriage(
-        config, offline=offline, refresh_llm=refresh_llm
+    active_llm = get_llm_triage(
+        config, llm=llm, offline=offline, refresh_llm=refresh_llm
     )
     all_venues = read_venues(config)
 
@@ -978,6 +978,13 @@ def discover(
             national_bounds=config.national_bounds,
             brand_match=brand_match,
         )
+        existing_id = id_to_venue.get(row.overture_id)
+        existing = all_venues.get(existing_id) if existing_id else None
+        prior_plausible = (
+            existing is not None
+            and existing.name == row.name
+            and existing.llm_name_plausible is True
+        )
         llm_plausibility_checked = False
         llm_name_plausible: bool | None = None
         if reason == ExclusionReason.NAME_NO_SIGNAL:
@@ -999,6 +1006,13 @@ def discover(
                     >= LLM_NAME_PLAUSIBLE_MIN_CONFIDENCE
                 ):
                     reason = None
+            elif prior_plausible:
+                # Persisted LLM plausibility keeps an admitted Venue stable
+                # on later tokenless runs; deterministic rules still govern
+                # all other candidates.
+                llm_plausibility_checked = True
+                llm_name_plausible = True
+                reason = None
         resolution: AddressResolution | None = None
         if reason is None:
             assert row.lat is not None and row.lon is not None
@@ -1016,8 +1030,6 @@ def discover(
             row.name, address["suburb"], address["postcode"]
         )
 
-        existing_id = id_to_venue.get(row.overture_id)
-        existing = all_venues.get(existing_id) if existing_id else None
         if existing is not None:
             if existing.overture_id == row.overture_id:
                 venue = _venue_from_row(
@@ -1188,5 +1200,10 @@ def discover(
         as_of=as_of,
         stage="discover",
         duration_ms=(time.perf_counter() - started_at) * 1000,
+        budget={
+            "llm_calls": active_llm.stats["calls"],
+            "llm_cache_hits": active_llm.stats["cache_hits"],
+            "llm_failures": active_llm.stats["failures"],
+        },
     )
     return len(discovered_ids)

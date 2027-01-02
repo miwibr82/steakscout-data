@@ -10,6 +10,12 @@ Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 WEEKDAY_ORDER: tuple[Weekday, ...] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 SourceKind = Literal["pdf", "browser", "static_html", "image_ocr"]
+LlmClassification = Literal[
+    "steak_night",
+    "steak_general",
+    "not_steak",
+    "uncertain",
+]
 ReviewReason = Literal[
     "first_trial",
     "low_confidence_offer",
@@ -244,9 +250,7 @@ class Venue(BaseModel):
     first_seen_at: date
     # Optional LLM triage hints (SPEC §6.4, issue #11). Never authoritative for
     # price/weekday/dish/cut extraction and never published.
-    llm_classification: (
-        Literal["steak_night", "steak_general", "not_steak", "uncertain"] | None
-    ) = None
+    llm_classification: LlmClassification | None = None
     llm_name_plausible: bool | None = None
     review_summary: str | None = None
 

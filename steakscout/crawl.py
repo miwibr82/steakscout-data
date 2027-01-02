@@ -24,7 +24,7 @@ from .assets import (
 )
 from .config import Config
 from .errors import OfflineNetworkError, SteakScoutError
-from .llm import LLM_SKIP_BROWSER_MIN_CONFIDENCE, LlmTriage
+from .llm import LLM_SKIP_BROWSER_MIN_CONFIDENCE, LlmTriage, get_llm_triage
 from .menu import (
     extract_specials_from_html,
     extract_specials_from_text,
@@ -36,6 +36,7 @@ from .models import (
     CrawlResult,
     CrawlStats,
     EvidenceStatus,
+    LlmClassification,
     MenuLink,
     PendingLink,
     PublicationState,
@@ -1334,7 +1335,7 @@ def _pop_hours_candidate(
     return None
 
 
-_CLASSIFICATION_RANK = {
+_CLASSIFICATION_RANK: dict[LlmClassification, int] = {
     "not_steak": 0,
     "uncertain": 1,
     "steak_general": 2,
@@ -1343,17 +1344,30 @@ _CLASSIFICATION_RANK = {
 
 
 def _best_classification(
-    current: str | None, candidate: str | None
-) -> str | None:
+    current: LlmClassification | None,
+    candidate: LlmClassification | None,
+) -> LlmClassification | None:
     if candidate is None:
         return current
     if current is None:
         return candidate
-    if _CLASSIFICATION_RANK.get(candidate, 0) >= _CLASSIFICATION_RANK.get(
-        current, 0
-    ):
+    if _CLASSIFICATION_RANK[candidate] >= _CLASSIFICATION_RANK[current]:
         return candidate
     return current
+
+
+def _review_evidence_urls(venue: Venue) -> list[str]:
+    urls: list[str] = []
+    candidates = [
+        *(special.source_url for special in venue.specials),
+        *(link.url for link in venue.menu_urls),
+        *(link.url for link in venue.pdf_menu_urls),
+        *((venue.website,) if venue.website else ()),
+    ]
+    for url in candidates:
+        if url and url not in urls:
+            urls.append(url)
+    return urls
 
 
 def _crawl_venue(
@@ -1447,7 +1461,7 @@ def _crawl_venue(
         static_content_seen = False
         render_candidate: _RenderCandidate | None = None
         render_failure: str | None = None
-        observed_llm_classification: str | None = None
+        observed_llm_classification: LlmClassification | None = None
 
         def add_cap(name: str) -> None:
             if name not in caps_hit:
@@ -2237,6 +2251,33 @@ def _crawl_venue(
             sorted(pdf_links.values(), key=lambda link: not link.has_steak)
         )
 
+        final_review_reasons = sorted(
+            asset_review_reasons
+            | (
+                set(venue.review_reasons)
+                if resuming
+                else {
+                    reason
+                    for reason in venue.review_reasons
+                    if reason
+                    not in {REVIEW_PDF_UNREADABLE, REVIEW_OCR_FAILED}
+                }
+            )
+        )
+        review_summary = venue.review_summary
+        if final_review_reasons and llm is not None:
+            summary = llm.summarise_review(
+                name=venue.name,
+                website=venue.website,
+                evidence_status=evidence_status.value,
+                review_reasons=[str(reason) for reason in final_review_reasons],
+                evidence_urls=_review_evidence_urls(venue),
+            )
+            if summary is not None:
+                review_summary = summary.summary
+        elif not final_review_reasons:
+            review_summary = None
+
         common_updates: dict = {
             "last_checked_at": as_of,
             "attempts": attempts,
@@ -2253,19 +2294,8 @@ def _crawl_venue(
                 render_ms=render_ms,
             ),
             "quality_flags": quality_flags,
-            "review_reasons": sorted(
-                asset_review_reasons
-                | (
-                    set(venue.review_reasons)
-                    if resuming
-                    else {
-                        reason
-                        for reason in venue.review_reasons
-                        if reason
-                        not in {REVIEW_PDF_UNREADABLE, REVIEW_OCR_FAILED}
-                    }
-                )
-            ),
+            "review_reasons": final_review_reasons,
+            "review_summary": review_summary,
             "crawl_result": crawl_result,
             "caps_hit": caps_hit,
             "pending_links": pending_links,
@@ -2391,8 +2421,9 @@ def crawl(
         offline=offline,
         refresh_render=refresh_render,
     )
-    active_llm = llm or LlmTriage(
+    active_llm = get_llm_triage(
         config,
+        llm=llm,
         offline=offline,
         refresh_llm=refresh_llm,
     )
@@ -2436,8 +2467,9 @@ def crawl(
             **budget,
             "bytes": run_budget.bytes_used,
             "browser_minutes": round(run_budget.browser_ms / 60_000, 3),
-            "llm_calls": active_llm.calls_made,
-            "llm_cache_hits": active_llm.cache_hits,
+            "llm_calls": active_llm.stats["calls"],
+            "llm_cache_hits": active_llm.stats["cache_hits"],
+            "llm_failures": active_llm.stats["failures"],
         },
     )
     return crawled

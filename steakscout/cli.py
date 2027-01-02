@@ -53,12 +53,6 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
         help="Make every network call fail fast; use recorded fixtures",
     )
     parser.add_argument(
-        "--refresh-llm",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="Invalidate the optional Workers AI triage cache for this run",
-    )
-    parser.add_argument(
         "--as-of",
         type=date.fromisoformat,
         default=None,
@@ -100,12 +94,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Make every network call fail fast; use recorded fixtures",
     )
-    parser.add_argument(
-        "--refresh-llm",
-        action="store_true",
-        default=False,
-        help="Invalidate the optional Workers AI triage cache for this run",
-    )
     subparsers = parser.add_subparsers(dest="stage", required=True)
 
     discover_parser = subparsers.add_parser("discover", help="Discover Venues")
@@ -122,6 +110,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     discover_parser.add_argument("--brands-report", action="store_true")
     discover_parser.add_argument("--explain-exclusions", action="store_true")
+    discover_parser.add_argument(
+        "--refresh-llm",
+        action="store_true",
+        help="Invalidate the optional Workers AI triage cache for this run",
+    )
     _add_common(discover_parser)
 
     plan_parser = subparsers.add_parser("plan", help="Build the crawl queue")
@@ -138,6 +131,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--refresh-render",
         action="store_true",
         help="Invalidate the render cache for this run",
+    )
+    crawl_parser.add_argument(
+        "--refresh-llm",
+        action="store_true",
+        help="Invalidate the optional Workers AI triage cache for this run",
     )
     _add_common(crawl_parser)
 
@@ -263,12 +261,7 @@ def _cmd_extract(config: Config, args: argparse.Namespace) -> int:
 
 def _cmd_derive(config: Config, args: argparse.Namespace) -> int:
     as_of = resolve_as_of(args.as_of)
-    count = derive(
-        config,
-        as_of=as_of,
-        offline=args.offline,
-        refresh_llm=args.refresh_llm,
-    )
+    count = derive(config, as_of=as_of)
     print(f"derive: {count} venue(s) derived")
     return 0
 
