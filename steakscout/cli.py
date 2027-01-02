@@ -53,6 +53,12 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
         help="Make every network call fail fast; use recorded fixtures",
     )
     parser.add_argument(
+        "--refresh-llm",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Invalidate the optional Workers AI triage cache for this run",
+    )
+    parser.add_argument(
         "--as-of",
         type=date.fromisoformat,
         default=None,
@@ -93,6 +99,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Make every network call fail fast; use recorded fixtures",
+    )
+    parser.add_argument(
+        "--refresh-llm",
+        action="store_true",
+        default=False,
+        help="Invalidate the optional Workers AI triage cache for this run",
     )
     subparsers = parser.add_subparsers(dest="stage", required=True)
 
@@ -180,6 +192,7 @@ def _cmd_discover(config: Config, args: argparse.Namespace) -> int:
         refresh=args.refresh_overture,
         as_of=as_of,
         offline=args.offline,
+        refresh_llm=args.refresh_llm,
     )
     print(f"discover: {count} venue(s) discovered")
     if args.brands_report or args.explain_exclusions:
@@ -233,6 +246,7 @@ def _cmd_crawl(config: Config, args: argparse.Namespace) -> int:
         max_browser_minutes=args.max_browser_minutes,
         max_bytes=args.max_bytes,
         refresh_render=args.refresh_render,
+        refresh_llm=args.refresh_llm,
     )
     print(f"crawl: {count} venue(s) crawled")
     return 0
@@ -249,7 +263,12 @@ def _cmd_extract(config: Config, args: argparse.Namespace) -> int:
 
 def _cmd_derive(config: Config, args: argparse.Namespace) -> int:
     as_of = resolve_as_of(args.as_of)
-    count = derive(config, as_of=as_of)
+    count = derive(
+        config,
+        as_of=as_of,
+        offline=args.offline,
+        refresh_llm=args.refresh_llm,
+    )
     print(f"derive: {count} venue(s) derived")
     return 0
 

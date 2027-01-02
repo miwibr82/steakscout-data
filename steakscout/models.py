@@ -242,6 +242,13 @@ class Venue(BaseModel):
     pdf_menu_urls: list[MenuLink] = Field(default_factory=list)
     link_failures: dict[str, int] = Field(default_factory=dict)
     first_seen_at: date
+    # Optional LLM triage hints (SPEC §6.4, issue #11). Never authoritative for
+    # price/weekday/dish/cut extraction and never published.
+    llm_classification: (
+        Literal["steak_night", "steak_general", "not_steak", "uncertain"] | None
+    ) = None
+    llm_name_plausible: bool | None = None
+    review_summary: str | None = None
 
 
 class PublishedVenue(BaseModel):

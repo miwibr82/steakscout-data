@@ -38,6 +38,7 @@ from .identity import (
     normalise_state_code,
     phones_match,
 )
+from .llm import LLM_NAME_PLAUSIBLE_MIN_CONFIDENCE, LlmTriage
 from .models import (
     AppCategory,
     ExclusionReason,
@@ -931,6 +932,8 @@ def discover(
     refresh: bool = False,
     as_of: date,
     offline: bool = False,
+    refresh_llm: bool = False,
+    llm: LlmTriage | None = None,
 ) -> int:
     """Turn Overture Candidates in the selected extract into Venues or tombstones."""
     started_at = time.perf_counter()
@@ -947,6 +950,9 @@ def discover(
     )
     brand_rules = load_brand_rules(config)
     geo_resolver: GeoResolver = load_geo_resolver(config)
+    active_llm = llm or LlmTriage(
+        config, offline=offline, refresh_llm=refresh_llm
+    )
     all_venues = read_venues(config)
 
     current_row_ids = {row.overture_id for row in rows}
@@ -972,6 +978,27 @@ def discover(
             national_bounds=config.national_bounds,
             brand_match=brand_match,
         )
+        llm_plausibility_checked = False
+        llm_name_plausible: bool | None = None
+        if reason == ExclusionReason.NAME_NO_SIGNAL:
+            assessment = active_llm.assess_name_plausibility(
+                row.name,
+                category=category.value,
+                basic_category=row.basic_category,
+                category_primary=row.category_primary,
+                category_path=", ".join(
+                    category_path_tokens(row.category_path)
+                ),
+            )
+            if assessment is not None:
+                llm_plausibility_checked = True
+                llm_name_plausible = assessment.plausible
+                if (
+                    assessment.plausible
+                    and assessment.confidence
+                    >= LLM_NAME_PLAUSIBLE_MIN_CONFIDENCE
+                ):
+                    reason = None
         resolution: AddressResolution | None = None
         if reason is None:
             assert row.lat is not None and row.lon is not None
@@ -1087,6 +1114,13 @@ def discover(
                         brand_rules=brand_rules,
                         resolution=resolution,
                     )
+
+        if llm_plausibility_checked:
+            venue = venue.model_copy(
+                update={"llm_name_plausible": llm_name_plausible}
+            )
+        elif venue.llm_name_plausible is not None:
+            venue = venue.model_copy(update={"llm_name_plausible": None})
 
         all_venues[venue.id] = venue
         for overture_id in _venue_overture_ids(venue):
