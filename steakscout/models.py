@@ -29,6 +29,7 @@ ReviewReason = Literal[
     "stale_evidence",
     "new_domain",
     "manual_check_requested",
+    "site_unreachable",
 ]
 REVIEW_PDF_UNREADABLE: ReviewReason = "pdf_unreadable"
 REVIEW_OCR_FAILED: ReviewReason = "ocr_failed"
@@ -219,6 +220,7 @@ class Venue(BaseModel):
     check_tier: str = "T1"
     next_check_at: date | None = None
     last_checked_at: date | None = None
+    last_verified_at: date | None = None
     attempts: int = 0
     last_error: str | None = None
     exclusion_reason: ExclusionReason | None = None

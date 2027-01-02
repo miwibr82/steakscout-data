@@ -175,17 +175,24 @@ def _safe_version(version: str) -> str:
     return cleaned or "renderer"
 
 
-def render_cache_path(config: Config, url: str) -> Path:
+def render_cache_path(
+    config: Config, url: str, *, relaxed_tls: bool = False
+) -> Path:
     """Render cache key: URL hash + renderer version (SPEC §8.6)."""
-    return (
+    base = (
         config.render_cache_dir
         / _safe_version(config.renderer_version)
         / f"{_url_hash(url)}.json"
     )
+    if relaxed_tls:
+        return base.with_name(f"{base.stem}.relaxed-tls.json")
+    return base
 
 
-def read_render_cache(config: Config, url: str) -> RenderResult | None:
-    path = render_cache_path(config, url)
+def read_render_cache(
+    config: Config, url: str, *, relaxed_tls: bool = False
+) -> RenderResult | None:
+    path = render_cache_path(config, url, relaxed_tls=relaxed_tls)
     if not path.exists():
         return None
     try:
@@ -213,8 +220,9 @@ def write_render_cache(
     result: RenderResult,
     *,
     as_of: date | None = None,
+    relaxed_tls: bool = False,
 ) -> Path:
-    path = render_cache_path(config, result.url)
+    path = render_cache_path(config, result.url, relaxed_tls=relaxed_tls)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "url": result.url,
@@ -258,6 +266,10 @@ class FixtureRenderer:
             raise OfflineNetworkError(f"Offline: no recorded render fixture for {url}")
         if not isinstance(entry, dict):
             raise SteakScoutError("Render fixture entry must be a JSON object")
+        if entry.get("error"):
+            from .errors import exception_for_fixture_error
+
+            raise exception_for_fixture_error(str(entry["error"]))
         body = entry.get("html")
         if body is None:
             body = entry.get("body")
@@ -269,8 +281,6 @@ class FixtureRenderer:
         if body is None:
             body = ""
         status = int(entry.get("status", 200))
-        if not 200 <= status < 300:
-            raise SteakScoutError(f"Render fixture returned HTTP {status} for {url}")
         return RenderCapture(
             html=str(body),
             final_url=str(entry.get("final_url") or url),
@@ -282,7 +292,12 @@ class BrowserBackend(Protocol):
     """One browser process's rendering backend."""
 
     def render(
-        self, url: str, *, timeout_ms: int, user_agent: str | None
+        self,
+        url: str,
+        *,
+        timeout_ms: int,
+        user_agent: str | None,
+        ignore_https_errors: bool = False,
     ) -> RenderCapture: ...
 
     @property
@@ -380,12 +395,21 @@ class PlaywrightBrowserBackend:
         return self._browser
 
     def render(
-        self, url: str, *, timeout_ms: int, user_agent: str | None
+        self,
+        url: str,
+        *,
+        timeout_ms: int,
+        user_agent: str | None,
+        ignore_https_errors: bool = False,
     ) -> RenderCapture:
         browser = self._ensure_started()
         context_kwargs: dict[str, Any] = {}
         if user_agent:
             context_kwargs["user_agent"] = user_agent
+        if ignore_https_errors:
+            # TLS relaxation is confined to the browser (SPEC §6.2.1); static
+            # httpx requests always keep strict certificate verification.
+            context_kwargs["ignore_https_errors"] = True
         context = browser.new_context(**context_kwargs)
         try:
             initial_host = (urlsplit(url).hostname or "").lower().removeprefix(
@@ -527,14 +551,26 @@ class RenderWorker:
                 pass
             self.stats.recycles += 1
 
-    def render(self, url: str) -> RenderCapture:
+    def render(
+        self,
+        url: str,
+        *,
+        timeout_ms: int | None = None,
+        ignore_https_errors: bool = False,
+    ) -> RenderCapture:
         backend = self._backend if self._backend is not None else self._start()
         try:
-            capture = backend.render(
-                url,
-                timeout_ms=self.config.render_timeout_ms,
-                user_agent=self.config.user_agent,
-            )
+            kwargs: dict[str, Any] = {
+                "timeout_ms": (
+                    self.config.render_timeout_ms
+                    if timeout_ms is None
+                    else timeout_ms
+                ),
+                "user_agent": self.config.user_agent,
+            }
+            if ignore_https_errors:
+                kwargs["ignore_https_errors"] = True
+            capture = backend.render(url, **kwargs)
         except Exception:
             self.stats.pages_rendered += 1
             self._recycle()
@@ -591,9 +627,19 @@ class RenderPool:
             self._next += 1
             return worker
 
-    def render(self, url: str) -> RenderResult:
+    def render(
+        self,
+        url: str,
+        *,
+        timeout_ms: int | None = None,
+        ignore_https_errors: bool = False,
+    ) -> RenderResult:
         worker = self._choose_worker()
-        capture = worker.render(url)
+        capture = worker.render(
+            url,
+            timeout_ms=timeout_ms,
+            ignore_https_errors=ignore_https_errors,
+        )
         return RenderResult(
             url=url,
             final_url=capture.final_url,
@@ -637,8 +683,15 @@ class Renderer:
         self.pages_rendered = 0
         self.cache_hits = 0
 
-    def render(self, url: str, *, as_of: date | None = None) -> RenderResult:
-        if not self.refresh_render:
+    def render(
+        self,
+        url: str,
+        *,
+        as_of: date | None = None,
+        timeout_ms: int | None = None,
+        ignore_https_errors: bool = False,
+    ) -> RenderResult:
+        if not self.refresh_render and not ignore_https_errors:
             cached = read_render_cache(self.config, url)
             if cached is not None:
                 self.cache_hits += 1
@@ -657,9 +710,20 @@ class Renderer:
         else:
             if self._pool is None:
                 self._pool = RenderPool(self.config)
-            result = self._pool.render(url)
+            result = self._pool.render(
+                url,
+                timeout_ms=timeout_ms,
+                ignore_https_errors=ignore_https_errors,
+            )
         self.pages_rendered += 1
-        write_render_cache(self.config, result, as_of=as_of)
+        # Relaxed-TLS captures live under a separate cache key so ordinary
+        # renders never serve them (SPEC §6.2.1).
+        write_render_cache(
+            self.config,
+            result,
+            as_of=as_of,
+            relaxed_tls=ignore_https_errors,
+        )
         return result
 
     def close(self) -> None:
