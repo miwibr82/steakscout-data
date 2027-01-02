@@ -107,6 +107,14 @@ def extract(
     venues = read_venues(config)
     processed = 0
     for venue in venues.values():
+        if venue.crawl_result in {
+            CrawlResult.BLOCKED,
+            CrawlResult.ERROR,
+            CrawlResult.TRUNCATED,
+        }:
+            # A visit that could not evaluate the Venue must not re-confirm
+            # old evidence or reset its staleness clock (SPEC §6.2.1, §8.1.2).
+            continue
         pages = _crawl_pages(config, venue.id)
         asset_pages = _crawl_asset_pages(config, venue.id)
         if not pages and not asset_pages:
@@ -166,6 +174,13 @@ def extract(
         specials: list[Special] = list(merged.values())
 
         asset_failure = bool(set(venue.review_reasons) & ASSET_FAILURE_REASONS)
+        positive = venue.evidence_status in {
+            EvidenceStatus.STEAK_NIGHT,
+            EvidenceStatus.STEAK_GENERAL,
+        }
+        preserved_evidence = positive and bool(
+            venue.specials or venue.steak_items
+        )
         updates: dict = {}
         if specials:
             updates["specials"] = specials
@@ -174,19 +189,28 @@ def extract(
                 SOURCE_BASE_CONFIDENCE.get(special.source_kind, 0.30)
                 for special in specials
             )
+            updates["last_verified_at"] = verified_at
         elif asset_failure and not (
             venue.crawl_result == CrawlResult.FOUND
             and venue.evidence_status == EvidenceStatus.STEAK_GENERAL
         ):
-            # Unreadable PDF / OCR failure never becomes no_steak (issue #10),
-            # even when the Venue carried positive evidence on an earlier run.
-            updates["specials"] = []
-            updates["evidence_status"] = EvidenceStatus.UNKNOWN
-            updates["offer_confidence"] = None
+            # Unreadable PDF / OCR failure never becomes no_steak (issue #10).
+            # If the Venue already carries positive evidence, keep it so a
+            # failed subpage never overrides existing evidence (issue #12).
+            if not preserved_evidence:
+                updates["specials"] = []
+                updates["evidence_status"] = EvidenceStatus.UNKNOWN
+                updates["offer_confidence"] = None
         elif venue.crawl_result == CrawlResult.COMPLETE:
-            updates["specials"] = []
-            updates["evidence_status"] = EvidenceStatus.NO_STEAK
-            updates["offer_confidence"] = None
+            if (
+                "partial_block" in venue.quality_flags
+                and preserved_evidence
+            ):
+                updates = {}
+            else:
+                updates["specials"] = []
+                updates["evidence_status"] = EvidenceStatus.NO_STEAK
+                updates["offer_confidence"] = None
         venues[venue.id] = venue.model_copy(update=updates)
         processed += 1
 

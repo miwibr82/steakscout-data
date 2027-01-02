@@ -4,9 +4,28 @@ import time
 from datetime import date
 
 from .config import Config
-from .models import CrawlResult, EvidenceStatus, PublicationState
-from .schedule import with_schedule
+from .models import (
+    CrawlResult,
+    EvidenceStatus,
+    PublicationState,
+    ReviewReason,
+    Venue,
+)
+from .schedule import is_stale, with_schedule
 from .state import read_venues, update_run_record, write_venues
+
+
+def _with_review_reason(
+    venue: Venue, reason: ReviewReason, *, present: bool
+) -> Venue:
+    reasons = list(venue.review_reasons)
+    if present and reason not in reasons:
+        reasons.append(reason)
+    if not present:
+        reasons = [item for item in reasons if item != reason]
+    if reasons == venue.review_reasons:
+        return venue
+    return venue.model_copy(update={"review_reasons": reasons})
 
 
 def derive(config: Config, *, as_of: date) -> int:
@@ -20,25 +39,52 @@ def derive(config: Config, *, as_of: date) -> int:
         }:
             continue
 
+        stale = is_stale(venue, as_of)
         if venue.crawl_result in {
             CrawlResult.BLOCKED,
             CrawlResult.ERROR,
             CrawlResult.TRUNCATED,
         }:
             # Blocked/errored/truncated re-checks schedule a retry but never
-            # unpublish a live Venue by themselves (SPEC §8.1.1–8.1.2).
-            venues[venue.id] = with_schedule(venue, as_of)
+            # unpublish a live Venue by themselves; stale evidence ages out
+            # under the normal staleness rule (SPEC 8.1.1-8.1.2).
+            updated = venue
+            if venue.publication_state == PublicationState.PUBLISHED and stale:
+                updated = updated.model_copy(
+                    update={"publication_state": PublicationState.UNPUBLISHED}
+                )
+                updated = _with_review_reason(
+                    updated, "stale_evidence", present=True
+                )
+            venues[venue.id] = with_schedule(updated, as_of)
             continue
 
         evidence = venue.evidence_status
         if evidence in {EvidenceStatus.STEAK_NIGHT, EvidenceStatus.STEAK_GENERAL}:
-            publication_state = PublicationState.PUBLISHED
+            if stale:
+                if venue.publication_state in {
+                    PublicationState.PUBLISHED,
+                    PublicationState.UNPUBLISHED,
+                }:
+                    publication_state = PublicationState.UNPUBLISHED
+                else:
+                    publication_state = PublicationState.DRAFT
+                updated = _with_review_reason(
+                    venue, "stale_evidence", present=True
+                )
+            else:
+                publication_state = PublicationState.PUBLISHED
+                updated = _with_review_reason(
+                    venue, "stale_evidence", present=False
+                )
         elif venue.publication_state == PublicationState.PUBLISHED:
             publication_state = PublicationState.UNPUBLISHED
+            updated = venue
         else:
             publication_state = PublicationState.DRAFT
+            updated = venue
 
-        updated = venue.model_copy(
+        updated = updated.model_copy(
             update={"publication_state": publication_state}
         )
         venues[venue.id] = with_schedule(updated, as_of)

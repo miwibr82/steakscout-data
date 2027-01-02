@@ -589,6 +589,9 @@ def _venue_from_row(
         address=address,
     )
     link_updates = _merged_link_updates(existing, row, row_first=True)
+    resolved_website = website or _owned_website_from_list(
+        link_updates["websites"]
+    )
     updates.update(
         {
             **_merged_id_updates(
@@ -598,11 +601,20 @@ def _venue_from_row(
                 old_primary_was_merged=merged_old_primary,
             ),
             **link_updates,
-            "website": website
-            or _owned_website_from_list(link_updates["websites"]),
+            "website": resolved_website,
             "missing_runs": 0,
         }
     )
+    if (
+        existing is not None
+        and exclusion_reason is None
+        and existing.publication_state
+        not in {PublicationState.EXCLUDED, PublicationState.CLOSED}
+        and existing.website != resolved_website
+        and resolved_website is not None
+    ):
+        # A new/changed website URL or domain wakes a parked Venue (SPEC §8.3).
+        updates["next_check_at"] = as_of
     quality_flags = set(existing.quality_flags if existing is not None else [])
     if resolution is not None:
         quality_flags -= _GEO_QUALITY_FLAGS
@@ -654,13 +666,23 @@ def _merge_losing_row_into_venue(
 ) -> Venue:
     """Keep the higher-confidence Venue while retaining the loser's identity/links."""
     link_updates = _merged_link_updates(venue, row, row_first=False)
+    resolved_website = venue.website or _owned_website_from_list(
+        link_updates["websites"]
+    )
     updates: dict[str, Any] = {
         **_merged_id_updates(venue, row, row_becomes_primary=False),
         **link_updates,
-        "website": venue.website
-        or _owned_website_from_list(link_updates["websites"]),
+        "website": resolved_website,
         "missing_runs": 0,
     }
+    if (
+        exclusion_reason is None
+        and venue.publication_state
+        not in {PublicationState.EXCLUDED, PublicationState.CLOSED}
+        and venue.website != resolved_website
+        and resolved_website is not None
+    ):
+        updates["next_check_at"] = as_of
     if (
         venue.publication_state in {PublicationState.EXCLUDED, PublicationState.CLOSED}
         and exclusion_reason is None

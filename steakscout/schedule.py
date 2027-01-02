@@ -5,9 +5,49 @@ from datetime import date, timedelta
 from .config import (
     BLOCKED_BACKOFF_DAYS,
     PARK_AFTER_FAILURES_DAYS,
+    STALE_TIER_FACTOR,
     TIER_INTERVAL_DAYS,
 )
 from .models import CrawlResult, EvidenceStatus, Venue
+
+
+def _inferred_verified_date(venue: Venue) -> date | None:
+    if venue.last_verified_at is not None:
+        return venue.last_verified_at
+    if venue.specials:
+        return max(special.last_verified_at for special in venue.specials)
+    return venue.last_checked_at
+
+
+def is_parked(venue: Venue, as_of: date) -> bool:
+    """True when a Venue's next check is a park interval, not a short retry."""
+    if venue.next_check_at is None or venue.next_check_at <= as_of:
+        return False
+    days_away = (venue.next_check_at - as_of).days
+    if venue.crawl_result in {CrawlResult.BLOCKED, CrawlResult.ERROR}:
+        return (
+            venue.attempts > len(BLOCKED_BACKOFF_DAYS)
+            or days_away > 30
+        )
+    if venue.crawl_result == CrawlResult.TRUNCATED:
+        return venue.attempts >= 2 or days_away > 30
+    return venue.check_tier.upper() in {"T1", "T5"} or days_away > 30
+
+
+def is_stale(venue: Venue, as_of: date) -> bool:
+    """Return True when positive evidence has outlived 4x its tier interval."""
+    interval = TIER_INTERVAL_DAYS.get(venue.check_tier.upper())
+    if not interval:
+        return False
+    verified = _inferred_verified_date(venue)
+    if verified is None:
+        return False
+    return (as_of - verified).days > interval * STALE_TIER_FACTOR
+
+
+def wake_venue(venue: Venue, as_of: date) -> Venue:
+    """Apply a change-signal wake-up: make the parked Venue due now."""
+    return venue.model_copy(update={"next_check_at": as_of})
 
 
 def backoff_days(attempts: int) -> int:

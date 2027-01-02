@@ -19,10 +19,18 @@ USER_AGENT = (
 # Browser escalation bounds (SPEC §6.1.1, §6.2, §8.6, issue #9).
 RENDERER_VERSION = "chromium-headless-shell-v1"
 RENDER_TIMEOUT_MS = 20_000
+RENDER_TIMEOUT_RETRY_MS = 30_000
 BROWSER_WORKER_COUNT = 2
 RENDER_RECYCLE_PAGES = 25
 RENDER_MAX_RSS_BYTES = int(1.5 * 1024 * 1024 * 1024)
 MIN_SCRATCH_FREE_BYTES = 2 * 1024 * 1024 * 1024
+
+# Playbook request policy (SPEC §6.2.1, issue #12).
+HTTP_TIMEOUT_SECONDS = 10.0
+HTTP_TIMEOUT_RETRY_SECONDS = 20.0
+RATE_LIMIT_PERSIST_ATTEMPTS = 3
+STALE_TIER_FACTOR = 4
+DEFAULT_SITEMAP_PATH = "/sitemap.xml"
 
 # Optional Workers AI triage (SPEC §6.4, §8.6; issue #11).
 DEFAULT_LLM_MODEL = "@cf/meta/llama-3.1-8b-instruct-fp8-fast"
@@ -160,6 +168,10 @@ class Config:
     min_domain_delay_seconds: float = MIN_DOMAIN_DELAY_SECONDS
     renderer_version: str = RENDERER_VERSION
     render_timeout_ms: int = RENDER_TIMEOUT_MS
+    render_timeout_retry_ms: int = RENDER_TIMEOUT_RETRY_MS
+    http_timeout_seconds: float = HTTP_TIMEOUT_SECONDS
+    http_timeout_retry_seconds: float = HTTP_TIMEOUT_RETRY_SECONDS
+    rate_limit_persist_attempts: int = RATE_LIMIT_PERSIST_ATTEMPTS
     browser_workers: int = BROWSER_WORKER_COUNT
     render_recycle_pages: int = RENDER_RECYCLE_PAGES
     render_max_rss_bytes: int = RENDER_MAX_RSS_BYTES

@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import hashlib
 import heapq
+import inspect
 import json
 import math
 import re
 import shutil
+import socket
+import ssl
 import time
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
@@ -22,8 +26,19 @@ from .assets import (
     process_image,
     process_pdf,
 )
-from .config import Config
-from .errors import OfflineNetworkError, SteakScoutError
+from .config import (
+    DEFAULT_SITEMAP_PATH,
+    HTTP_TIMEOUT_SECONDS,
+    PARK_AFTER_FAILURES_DAYS,
+    Config,
+)
+from .errors import (
+    DnsFailure,
+    OfflineNetworkError,
+    RequestTimeout,
+    SteakScoutError,
+    TlsFailure,
+)
 from .llm import LLM_SKIP_BROWSER_MIN_CONFIDENCE, LlmTriage, get_llm_triage
 from .menu import (
     extract_specials_from_html,
@@ -45,7 +60,7 @@ from .models import (
     Venue,
 )
 from .render import Renderer, escalation_reason, has_min_free_disk, visible_text
-from .schedule import with_schedule
+from .schedule import is_parked, wake_venue, with_schedule
 from .state import read_venues, update_run_record, write_venues
 
 # SPEC §6.1.2: a truncated Venue resumes from pending_links with its caps
@@ -297,6 +312,267 @@ GENERIC_ANCHORS = {
 }
 
 
+CAPTCHA_MARKERS = (
+    "captcha",
+    "recaptcha",
+    "g-recaptcha",
+    "hcaptcha",
+    "h-captcha",
+    "cf-turnstile",
+    "turnstile",
+    "verify you are human",
+    "verify that you are human",
+    "i'm not a robot",
+    "i am not a robot",
+    "are you a robot",
+    "human verification",
+    "complete the security check",
+    "prove you are human",
+)
+WAF_MARKERS = (
+    "attention required",
+    "just a moment",
+    "checking your browser",
+    "checking if the site connection is secure",
+    "cf-browser-verification",
+    "cf-challenge",
+    "cf-chl",
+    "challenge-platform",
+    "enable javascript and cookies to continue",
+    "ray id",
+    "web application firewall",
+    "request blocked",
+    "request unsuccessful",
+    "incapsula incident",
+    "sucuri website firewall",
+    "bot manager",
+    "akamai reference",
+    "you don't have permission to access",
+    "ddos protection",
+)
+CHALLENGE_STATUSES = frozenset({403, 429, 503})
+
+
+def _exception_for_fixture_error(error: str) -> Exception:
+    """Build a deterministic transport/render exception from an offline fixture."""
+    lowered = error.strip().lower()
+    if "dns" in lowered or "resolve" in lowered or "host" in lowered:
+        return DnsFailure(error)
+    if "tls" in lowered or "ssl" in lowered or "cert" in lowered:
+        return TlsFailure(error)
+    if "timeout" in lowered or "timed out" in lowered:
+        return RequestTimeout(error)
+    if "reset" in lowered or "connection" in lowered:
+        return ConnectionResetError(error)
+    return SteakScoutError(error)
+
+
+def _classify_network_exception(exc: BaseException) -> str:
+    if isinstance(exc, DnsFailure) or isinstance(exc, socket.gaierror):
+        return "dns"
+    if isinstance(exc, TlsFailure):
+        return "tls"
+    if isinstance(exc, RequestTimeout):
+        return "timeout"
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return "timeout"
+    if isinstance(exc, ssl.SSLError):
+        return "tls"
+    if isinstance(exc, (ConnectionResetError, BrokenPipeError)):
+        return "connection_reset"
+    name = type(exc).__name__.lower()
+    message = f"{exc}".lower()
+    haystack = f"{name} {message}"
+    if any(
+        token in haystack
+        for token in (
+            "ssl",
+            "tls",
+            "certificate",
+            "cert verify",
+            "self-signed",
+            "self signed",
+        )
+    ):
+        return "tls"
+    if any(
+        token in haystack
+        for token in (
+            "name or service not known",
+            "nodename nor servname",
+            "getaddrinfo",
+            "name resolution",
+            "dns",
+            "no address associated",
+            "temporary failure in name resolution",
+        )
+    ):
+        return "dns"
+    if "timed out" in haystack or "timeout" in haystack:
+        return "timeout"
+    if "reset" in haystack:
+        return "connection_reset"
+    return "network"
+
+
+def _challenge_reason(
+    body: str,
+    headers: dict[str, str] | None,
+    status: int | None,
+) -> str | None:
+    """Return captcha / waf_challenge for a challenge response, else None."""
+    header_map = {str(k).lower(): str(v).lower() for k, v in (headers or {}).items()}
+    lowered_body = (body or "").lower()
+    try:
+        text = visible_text(body or "").lower()
+    except Exception:
+        text = lowered_body
+    haystack = f"{text} {lowered_body[:20000]}"
+    captcha_hit = any(marker in haystack for marker in CAPTCHA_MARKERS)
+    if captcha_hit:
+        short_enough = len(text.strip()) < 2000
+        if short_enough or status in CHALLENGE_STATUSES:
+            return "captcha"
+    waf_hit = any(marker in haystack for marker in WAF_MARKERS)
+    if not waf_hit and status in {403, 503}:
+        if header_map.get("cf-mitigated") == "challenge" or header_map.get(
+            "x-waf-event-info"
+        ):
+            waf_hit = True
+        elif "cf-ray" in header_map and len(text.strip()) < 800:
+            waf_hit = True
+    if waf_hit and (
+        status in CHALLENGE_STATUSES or len(text.strip()) < 1500
+    ):
+        return "waf_challenge"
+    return None
+
+
+def _looks_malformed_html(html: str) -> bool:
+    if not isinstance(html, str) or not html.strip():
+        return True
+    if "\x00" in html:
+        return True
+    control_count = sum(
+        1 for char in html if ord(char) < 32 and char not in "\n\r\t"
+    )
+    if control_count > max(2, len(html) // 100):
+        return True
+    replacement_count = html.count("\ufffd")
+    if replacement_count > max(2, len(html) // 20):
+        return True
+    try:
+        tree = LexborHTMLParser(html)
+    except Exception:
+        return True
+    body = tree.body
+    root = tree.root
+    if body is None and root is None:
+        return True
+    if body is None:
+        visible = visible_text(html).strip()
+        if not visible and "<html" in html.lower():
+            return True
+    return False
+
+
+def _is_soft_404(html: str) -> bool:
+    lowered = html.lower()
+    return bool(
+        re.search(
+            r"<title[^>]*>[^<]*(?:404|page\s+not\s+found|not\s+found)[^<]*</title>",
+            lowered,
+        )
+        or re.search(
+            r"<h1[^>]*>[^<]*(?:404|page\s+not\s+found|not\s+found)[^<]*</h1>",
+            lowered,
+        )
+    )
+
+
+def _parse_retry_after(
+    value: str | None, *, as_of: date
+) -> tuple[float | None, date | None]:
+    """Parse Retry-After as seconds or an HTTP date."""
+    if value is None:
+        return None, None
+    raw = value.strip()
+    if not raw:
+        return None, None
+    try:
+        seconds = max(0.0, float(raw))
+    except ValueError:
+        try:
+            parsed = parsedate_to_datetime(raw)
+        except (TypeError, ValueError):
+            return None, None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        target_date = max(as_of, parsed.astimezone(timezone.utc).date())
+        return None, target_date
+    days = math.ceil(seconds / 86400)
+    return seconds, as_of + timedelta(days=days)
+
+
+def _homepage_variants(url: str) -> list[str]:
+    """Yield the original URL then one-off www/scheme variants (SPEC §6.2.1)."""
+    parsed = urlsplit(url)
+    host = parsed.hostname or ""
+    scheme = parsed.scheme.lower()
+    host_options = [host]
+    if host.startswith("www."):
+        host_options.append(host[4:])
+    elif host:
+        host_options.append(f"www.{host}")
+    scheme_options = [scheme]
+    if scheme == "http":
+        scheme_options.append("https")
+    elif scheme == "https":
+        scheme_options.append("http")
+    variants: list[str] = []
+    for scheme_option in scheme_options:
+        for host_option in host_options:
+            netloc = host_option
+            if parsed.port:
+                netloc = f"{host_option}:{parsed.port}"
+            candidate = urlunsplit(
+                (
+                    scheme_option,
+                    netloc,
+                    parsed.path or "/",
+                    parsed.query,
+                    "",
+                )
+            )
+            if candidate not in variants:
+                variants.append(candidate)
+    if url not in variants:
+        variants.insert(0, url)
+    return variants
+
+
+def _transport_supports_timeout(transport: object) -> bool:
+    try:
+        signature = inspect.signature(transport.get)  # type: ignore[attr-defined]
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return "timeout" in signature.parameters or any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in signature.parameters.values()
+    )
+
+
+def _transport_get(
+    transport: "Transport",
+    url: str,
+    headers: dict[str, str] | None,
+    timeout: float | None,
+) -> PageResponse:
+    if timeout is not None and _transport_supports_timeout(transport):
+        return transport.get(url, headers, timeout=timeout)  # type: ignore[call-arg]
+    return transport.get(url, headers)
+
+
 @dataclass(frozen=True)
 class PageResponse:
     status: int
@@ -345,6 +621,10 @@ class FixtureTransport:
         entry = self._responses.get(url)
         if entry is None:
             raise OfflineNetworkError(f"Offline: no recorded fixture for {url}")
+        if isinstance(entry, dict):
+            error = entry.get("error") or entry.get("network_error")
+            if error:
+                raise _exception_for_fixture_error(str(error))
         content: bytes | None = None
         body: str
         if "body_base64" in entry:
@@ -399,14 +679,26 @@ class HttpTransport:
     def __init__(self, config: Config) -> None:
         import httpx
 
+        self._timeout = (
+            config.http_timeout_seconds
+            if config.http_timeout_seconds > 0
+            else HTTP_TIMEOUT_SECONDS
+        )
+        # Static httpx always keeps strict TLS verification (SPEC §6.2.1).
         self._client = httpx.Client(
             headers={"User-Agent": config.user_agent},
             follow_redirects=True,
-            timeout=10.0,
+            timeout=self._timeout,
+            verify=True,
         )
 
-    def get(self, url: str, headers: dict[str, str] | None = None) -> PageResponse:
-        response = self._client.get(url, headers=headers)
+    def get(
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> PageResponse:
+        response = self._client.get(url, headers=headers, timeout=timeout)
         final_url = str(response.url)
         if domain_key(final_url) != domain_key(url):
             raise SteakScoutError(
@@ -458,6 +750,18 @@ class DomainDelay:
                 now += delay
         self._last_request[key] = now
         return delay
+
+    def raise_delay(self, retry_after_seconds: float | None = None) -> float:
+        """Raise the shared per-domain delay after a 429 (SPEC §6.2.1)."""
+        previous = self.min_delay_seconds
+        if retry_after_seconds is not None and retry_after_seconds > 0:
+            target = retry_after_seconds
+        else:
+            target = max(previous * 2.0, previous + 1.0)
+        # Keep the raised delay bounded to one hour so a hostile header cannot
+        # stall an entire run forever.
+        self.min_delay_seconds = min(3600.0, max(previous, target))
+        return self.min_delay_seconds - previous
 
 
 def _url_hash(url: str) -> str:
@@ -534,8 +838,30 @@ def _fetch_page(
     request_headers = _conditional_headers(cached) if cached is not None else {}
     if limiter is not None:
         limiter.wait(url)
+    timeout = (
+        config.http_timeout_seconds
+        if config.http_timeout_seconds > 0
+        else HTTP_TIMEOUT_SECONDS
+    )
     try:
-        response = transport.get(url, headers=request_headers or None)
+        try:
+            response = _transport_get(
+                transport, url, request_headers or None, timeout
+            )
+        except OfflineNetworkError:
+            raise
+        except Exception as exc:
+            if _classify_network_exception(exc) != "timeout":
+                raise
+            # SPEC §6.2.1: one retry with doubled timeout (static 10 -> 20 s).
+            if limiter is not None:
+                limiter.wait(url)
+            response = _transport_get(
+                transport,
+                url,
+                request_headers or None,
+                max(config.http_timeout_retry_seconds, timeout * 2),
+            )
     except OfflineNetworkError:
         if cached is not None and not refresh:
             return cached
@@ -565,10 +891,18 @@ class RobotsPolicy:
         self._config = config
         self._limiter = limiter
         self._policies: dict[str, tuple[str, object | None]] = {}
+        self._bodies: dict[str, str] = {}
+        self._hashes: dict[str, str] = {}
+        self._sitemaps: dict[str, list[str]] = {}
 
     def _origin(self, url: str) -> str:
         parts = urlsplit(url)
         return urlunsplit((parts.scheme, parts.netloc, "", "", ""))
+
+    @staticmethod
+    def _hash_body(body: str) -> str:
+        digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        return f"sha256:{digest}"
 
     def _policy_for(self, origin: str) -> tuple[str, object | None]:
         cached = self._policies.get(origin)
@@ -584,6 +918,16 @@ class RobotsPolicy:
         except Exception:
             policy: tuple[str, object | None] = ("allow_all", None)
         else:
+            self._bodies[origin] = response.body
+            self._hashes[origin] = self._hash_body(response.body)
+            sitemaps = [
+                match.strip()
+                for match in re.findall(
+                    r"(?im)^\s*sitemap\s*:\s*(\S+)", response.body
+                )
+                if match.strip()
+            ]
+            self._sitemaps[origin] = sitemaps
             body_lower = response.body.lower()
             if response.status == 200:
                 try:
@@ -612,6 +956,25 @@ class RobotsPolicy:
         return bool(parser.can_fetch(url, self._config.user_agent))  # type: ignore[attr-defined]
 
     # NOTE: Protego has no exported parser protocol; the type ignore above is local.
+
+    def hash_for(self, url: str) -> str | None:
+        origin = self._origin(url)
+        self._policy_for(origin)
+        return self._hashes.get(origin)
+
+    def body_for(self, url: str) -> str | None:
+        origin = self._origin(url)
+        self._policy_for(origin)
+        return self._bodies.get(origin)
+
+    def sitemap_urls_for(self, url: str) -> list[str]:
+        origin = self._origin(url)
+        self._policy_for(origin)
+        declared = list(self._sitemaps.get(origin, []))
+        default = f"{origin}{DEFAULT_SITEMAP_PATH}"
+        if default not in declared:
+            declared.append(default)
+        return declared
 
 
 def _clean_text(value: str) -> str:
@@ -987,19 +1350,21 @@ def _record_page(
     label: str,
     response: PageResponse,
     source_kind: str = "static_html",
+    renderer_version: str | None = None,
 ) -> None:
     body_sha = hashlib.sha256(response.body.encode("utf-8")).hexdigest()
     _write_scratch_page(scratch_dir, len(pages), response.body)
-    pages.append(
-        {
-            "url": url,
-            "label": label,
-            "http_status": response.status,
-            "sha256": body_sha,
-            "source_kind": source_kind,
-            "body": response.body,
-        }
-    )
+    entry = {
+        "url": url,
+        "label": label,
+        "http_status": response.status,
+        "sha256": body_sha,
+        "source_kind": source_kind,
+        "body": response.body,
+    }
+    if source_kind == "browser" and renderer_version:
+        entry["renderer_version"] = renderer_version
+    pages.append(entry)
 
 
 def _record_rendered_page(
@@ -1052,6 +1417,55 @@ def _cleanup_scratch(scratch_dir: Path) -> None:
         pass
 
 
+def _inferred_verified_at(venue: Venue) -> date | None:
+    if venue.last_verified_at is not None:
+        return venue.last_verified_at
+    if venue.specials:
+        return max(special.last_verified_at for special in venue.specials)
+    return venue.last_checked_at
+
+
+def _sitemap_content_hash(
+    config: Config,
+    transport: Transport,
+    robots: RobotsPolicy,
+    url: str,
+    *,
+    as_of: date,
+    limiter: DomainDelay,
+) -> str | None:
+    """Hash current sitemap content when one is available (change signal)."""
+    try:
+        sitemap_urls = robots.sitemap_urls_for(url)
+    except Exception:
+        sitemap_urls = [f"{urlsplit(url).scheme}://{urlsplit(url).netloc}{DEFAULT_SITEMAP_PATH}"]
+    bodies: list[tuple[str, str]] = []
+    for sitemap_url in sitemap_urls:
+        try:
+            response = _fetch_page(
+                config,
+                transport,
+                sitemap_url,
+                refresh=True,
+                as_of=as_of,
+                limiter=limiter,
+            )
+        except OfflineNetworkError:
+            continue
+        except Exception:
+            continue
+        if 200 <= response.status < 300 and response.body.strip():
+            bodies.append((sitemap_url, response.body))
+    if not bodies:
+        return None
+    if len(bodies) == 1:
+        digest = hashlib.sha256(bodies[0][1].encode("utf-8")).hexdigest()
+        return f"sha256:{digest}"
+    joined = "\n".join(f"{sitemap_url}\n{body}" for sitemap_url, body in bodies)
+    digest = hashlib.sha256(joined.encode("utf-8")).hexdigest()
+    return f"sha256:{digest}"
+
+
 def _record_failure(
     venue: Venue,
     *,
@@ -1060,43 +1474,80 @@ def _record_failure(
     last_error: str | None,
     http_status: int | None = None,
     blocked_reason: str | None = None,
+    content_hash_updates: dict[str, str] | None = None,
+    review_reason_add: set[ReviewReason] | None = None,
+    quality_flag_add: set[str] | None = None,
+    evidence_status_override: EvidenceStatus | None = None,
+    retry_after_next: date | None = None,
+    retry_after_seconds: float | None = None,
 ) -> Venue:
     previous_failed = venue.crawl_result in {
         CrawlResult.BLOCKED,
         CrawlResult.ERROR,
     }
     attempts = venue.attempts + 1 if previous_failed else 1
-    evidence_status = (
-        EvidenceStatus.BLOCKED
-        if result == CrawlResult.BLOCKED
-        else EvidenceStatus.ERROR
-    )
+    positive_evidence = venue.evidence_status in {
+        EvidenceStatus.STEAK_NIGHT,
+        EvidenceStatus.STEAK_GENERAL,
+    }
+    if evidence_status_override is not None:
+        evidence_status = evidence_status_override
+    elif positive_evidence:
+        # A failed re-check never erases existing evidence; it simply ages
+        # under the staleness rules (SPEC §8.1.1-8.1.2, issue #12).
+        evidence_status = venue.evidence_status
+    else:
+        evidence_status = (
+            EvidenceStatus.BLOCKED
+            if result == CrawlResult.BLOCKED
+            else EvidenceStatus.ERROR
+        )
+    last_verified_at = venue.last_verified_at
+    if positive_evidence and last_verified_at is None:
+        last_verified_at = _inferred_verified_at(venue)
+    review_reasons = [
+        reason
+        for reason in venue.review_reasons
+        if reason not in {REVIEW_PDF_UNREADABLE, REVIEW_OCR_FAILED}
+    ]
+    for reason in review_reason_add or set():
+        if reason not in review_reasons:
+            review_reasons.append(reason)
+    quality_flags = [
+        flag
+        for flag in venue.quality_flags
+        if flag not in {"crawl_truncated", "partial_block"}
+    ]
+    for flag in quality_flag_add or set():
+        if flag not in quality_flags:
+            quality_flags.append(flag)
+    content_hashes = dict(venue.content_hashes)
+    if content_hash_updates:
+        content_hashes.update(content_hash_updates)
     updated = venue.model_copy(
         update={
             "last_checked_at": as_of,
             "attempts": attempts,
             "crawl_result": result,
             "evidence_status": evidence_status,
+            "last_verified_at": last_verified_at,
             "last_error": last_error,
             "http_status": http_status,
             "blocked_reason": blocked_reason,
             "crawl_stats": CrawlStats(),
             "caps_hit": [],
             "pending_links": [],
-            "quality_flags": [
-                flag
-                for flag in venue.quality_flags
-                if flag != "crawl_truncated"
-            ],
-            "review_reasons": [
-                reason
-                for reason in venue.review_reasons
-                if reason
-                not in {REVIEW_PDF_UNREADABLE, REVIEW_OCR_FAILED}
-            ],
+            "content_hashes": content_hashes,
+            "quality_flags": quality_flags,
+            "review_reasons": review_reasons,
         }
     )
-    return with_schedule(updated, as_of)
+    scheduled = with_schedule(updated, as_of)
+    if retry_after_next is not None:
+        scheduled = scheduled.model_copy(
+            update={"next_check_at": retry_after_next}
+        )
+    return scheduled
 
 
 @dataclass(frozen=True)
@@ -1212,20 +1663,6 @@ def _page_has_steak_item(
         if re.search(r"\$\s?\d", line) or len(line) <= 80:
             return True
     return False
-
-
-def _is_soft_404(html: str) -> bool:
-    lowered = html.lower()
-    return bool(
-        re.search(
-            r"<title[^>]*>[^<]*(?:404|page\s+not\s+found|not\s+found)[^<]*</title>",
-            lowered,
-        )
-        or re.search(
-            r"<h1[^>]*>[^<]*(?:404|page\s+not\s+found|not\s+found)[^<]*</h1>",
-            lowered,
-        )
-    )
 
 
 def _unique_menu_labels(links: list[MenuLink]) -> list[MenuLink]:
@@ -1391,62 +1828,27 @@ def _crawl_venue(
     run_budget = run_budget or _RunBudget()
     caps = _venue_caps(config, resume=bool(venue.pending_links))
     try:
-        if not robots.allowed(homepage):
+        robots_allowed = False
+        robots_blocked_all = False
+        try:
+            robots_allowed = robots.allowed(homepage)
+            if not robots_allowed:
+                robots_blocked_all = True
+            robots_hash = robots.hash_for(homepage)
+        except OfflineNetworkError:
+            raise
+        except Exception:
+            robots_hash = None
+        robots_hash_updates = {"robots": robots_hash} if robots_hash else {}
+        if robots_blocked_all:
             return _record_failure(
                 venue,
                 as_of=as_of,
                 result=CrawlResult.BLOCKED,
                 last_error=None,
                 blocked_reason="robots",
-            )
-
-        try:
-            home_response = _fetch_page(
-                config,
-                transport,
-                homepage,
-                refresh=refresh,
-                as_of=as_of,
-                limiter=limiter,
-            )
-        except OfflineNetworkError:
-            raise
-        except Exception as exc:  # network/HTTP errors become venue error state
-            return _record_failure(
-                venue,
-                as_of=as_of,
-                result=CrawlResult.ERROR,
-                last_error=f"{type(exc).__name__}: {exc}",
-            )
-
-        run_budget.record_elapsed(visit_started)
-        last_tick = time.perf_counter()
-        status = home_response.status
-        if status in {401, 403}:
-            return _record_failure(
-                venue,
-                as_of=as_of,
-                result=CrawlResult.BLOCKED,
-                last_error=None,
-                http_status=status,
-                blocked_reason=f"http_{status}",
-            )
-        if status == 429:
-            return _record_failure(
-                venue,
-                as_of=as_of,
-                result=CrawlResult.ERROR,
-                last_error="http_429",
-                http_status=status,
-                blocked_reason="rate_limited",
-            )
-        if not 200 <= status < 300:
-            return _record_failure(
-                venue,
-                as_of=as_of,
-                result=CrawlResult.ERROR,
-                last_error=f"http_{status}",
-                http_status=status,
+                content_hash_updates=robots_hash_updates,
+                review_reason_add={"robots_blocked"},
             )
 
         pages: list[dict] = []
@@ -1462,10 +1864,498 @@ def _crawl_venue(
         render_candidate: _RenderCandidate | None = None
         render_failure: str | None = None
         observed_llm_classification: LlmClassification | None = None
+        playbook_flags: set[str] = set()
+        unreachable_kinds = {"dns", "connection_reset", "network"}
+        positive_before = venue.evidence_status in {
+            EvidenceStatus.STEAK_NIGHT,
+            EvidenceStatus.STEAK_GENERAL,
+        }
 
         def add_cap(name: str) -> None:
             if name not in caps_hit:
                 caps_hit.append(name)
+
+        def renderer_supports(parameter: str) -> bool:
+            if renderer is None:
+                return False
+            try:
+                signature = inspect.signature(renderer.render)
+            except (TypeError, ValueError):
+                return False
+            return parameter in signature.parameters or any(
+                item.kind == inspect.Parameter.VAR_KEYWORD
+                for item in signature.parameters.values()
+            )
+
+        def call_renderer(
+            url: str,
+            *,
+            ignore_https_errors: bool,
+            timeout_ms: int | None = None,
+        ):
+            assert renderer is not None
+            kwargs: dict[str, object] = {"as_of": as_of}
+            if ignore_https_errors and renderer_supports("ignore_https_errors"):
+                kwargs["ignore_https_errors"] = True
+            if timeout_ms is not None and renderer_supports("timeout_ms"):
+                kwargs["timeout_ms"] = timeout_ms
+            return renderer.render(url, **kwargs)  # type: ignore[arg-type]
+
+        def render_with_retry(
+            url: str, *, ignore_https_errors: bool = False
+        ):
+            nonlocal render_attempted
+            render_attempted = True
+            if renderer is None:
+                raise SteakScoutError("No browser renderer configured")
+            limiter.wait(url)
+            try:
+                return call_renderer(
+                    url,
+                    ignore_https_errors=ignore_https_errors,
+                    timeout_ms=config.render_timeout_ms,
+                )
+            except OfflineNetworkError:
+                raise
+            except Exception as exc:
+                if _classify_network_exception(exc) != "timeout":
+                    raise
+                # SPEC §6.2.1: render timeout retries once at 30 s.
+                limiter.wait(url)
+                return call_renderer(
+                    url,
+                    ignore_https_errors=ignore_https_errors,
+                    timeout_ms=config.render_timeout_retry_ms,
+                )
+
+        def mark_unreachable_review(updated: Venue, kind: str) -> Venue:
+            if kind not in unreachable_kinds:
+                return updated
+            if updated.attempts < 3:
+                return updated
+            reasons = list(updated.review_reasons)
+            if "site_unreachable" not in reasons:
+                reasons.append("site_unreachable")
+            return updated.model_copy(update={"review_reasons": reasons})
+
+        home_url = homepage
+        home_response: PageResponse | None = None
+        home_kind: str | None = None
+        home_exc: BaseException | None = None
+        missing_original_fixture: OfflineNetworkError | None = None
+        variants = _homepage_variants(homepage)
+        for index, candidate_url in enumerate(variants):
+            try:
+                home_response = _fetch_page(
+                    config,
+                    transport,
+                    candidate_url,
+                    refresh=refresh,
+                    as_of=as_of,
+                    limiter=limiter,
+                )
+                home_url = candidate_url
+                home_kind = None
+                home_exc = None
+                break
+            except OfflineNetworkError as exc:
+                if index == 0:
+                    missing_original_fixture = exc
+                continue
+            except Exception as exc:  # network/HTTP errors become venue error state
+                home_kind = _classify_network_exception(exc)
+                home_exc = exc
+                if home_kind == "dns":
+                    continue
+                break
+        if (
+            home_response is None
+            and home_exc is None
+            and missing_original_fixture is not None
+        ):
+            raise missing_original_fixture
+
+        if home_response is None:
+            last_error = (
+                f"{type(home_exc).__name__}: {home_exc}"
+                if home_exc is not None
+                else "network_error"
+            )
+            if home_kind == "tls":
+                # SPEC §6.2.1: browser-only relaxed certificate retry.
+                try:
+                    rendered = render_with_retry(
+                        homepage, ignore_https_errors=True
+                    )
+                except OfflineNetworkError:
+                    rendered = None
+                except Exception as render_exc:
+                    rendered = None
+                    last_error = f"{last_error}; render: {type(render_exc).__name__}: {render_exc}"
+                if rendered is not None:
+                    challenge = _challenge_reason(
+                        rendered.html, {}, rendered.status
+                    )
+                    if challenge == "captcha":
+                        return _record_failure(
+                            venue,
+                            as_of=as_of,
+                            result=CrawlResult.BLOCKED,
+                            last_error=None,
+                            http_status=rendered.status,
+                            blocked_reason="captcha",
+                            quality_flag_add={"tls_error"},
+                        )
+                    if challenge == "waf_challenge" or rendered.status in {
+                        403,
+                        503,
+                    }:
+                        return _record_failure(
+                            venue,
+                            as_of=as_of,
+                            result=CrawlResult.BLOCKED,
+                            last_error=None,
+                            http_status=rendered.status,
+                            blocked_reason=(
+                                "waf_challenge"
+                                if challenge == "waf_challenge"
+                                or rendered.status == 503
+                                else "http_403"
+                            ),
+                            quality_flag_add={"tls_error"},
+                        )
+                    if (
+                        200 <= rendered.status < 300
+                        and not _looks_malformed_html(rendered.html)
+                    ):
+                        playbook_flags.add("tls_error")
+                        home_response = PageResponse(
+                            status=rendered.status,
+                            headers={
+                                "content-type": "text/html; charset=utf-8"
+                            },
+                            body=rendered.html,
+                        )
+                        home_url = homepage
+                    else:
+                        return _record_failure(
+                            venue,
+                            as_of=as_of,
+                            result=CrawlResult.ERROR,
+                            last_error=last_error,
+                            quality_flag_add={"tls_error"},
+                        )
+                else:
+                    return _record_failure(
+                        venue,
+                        as_of=as_of,
+                        result=CrawlResult.ERROR,
+                        last_error=last_error,
+                        quality_flag_add={"tls_error"},
+                    )
+            else:
+                failure = _record_failure(
+                    venue,
+                    as_of=as_of,
+                    result=CrawlResult.ERROR,
+                    last_error=last_error,
+                    content_hash_updates=robots_hash_updates,
+                )
+                return mark_unreachable_review(
+                    failure, home_kind or "network"
+                )
+
+        assert home_response is not None
+        homepage_source_kind = "static_html"
+        rendered_home = home_response.status != 200 or False
+        if playbook_flags:
+            rendered_home = True
+            homepage_source_kind = "browser"
+
+        def render_home_fallback(
+            *,
+            reason: str,
+            http_status: int,
+            use_relaxed_tls: bool = False,
+        ) -> tuple[Venue | None, PageResponse | None]:
+            """One browser attempt for 403/WAF/malformed homepage (SPEC §6.2.1)."""
+            nonlocal home_response
+            if render_attempted:
+                return (
+                    _record_failure(
+                        venue,
+                        as_of=as_of,
+                        result=CrawlResult.BLOCKED
+                        if reason
+                        in {"http_403", "waf_challenge", "captcha"}
+                        else CrawlResult.ERROR,
+                        last_error=(
+                            None
+                            if reason
+                            in {"http_403", "waf_challenge", "captcha"}
+                            else reason
+                        ),
+                        http_status=http_status,
+                        blocked_reason=(
+                            reason
+                            if reason
+                            in {
+                                "http_403",
+                                "waf_challenge",
+                                "captcha",
+                                "http_401",
+                                "rate_limited",
+                            }
+                            else None
+                        ),
+                        content_hash_updates=robots_hash_updates,
+                        quality_flag_add=set(playbook_flags),
+                    ),
+                    None,
+                )
+            render_failure_message: str | None = None
+            try:
+                rendered = render_with_retry(
+                    home_url, ignore_https_errors=use_relaxed_tls
+                )
+            except OfflineNetworkError:
+                rendered = None
+            except Exception as render_exc:
+                rendered = None
+                render_failure_message = (
+                    f"{type(render_exc).__name__}: {render_exc}"
+                )
+            if rendered is None:
+                return (
+                    _record_failure(
+                        venue,
+                        as_of=as_of,
+                        result=(
+                            CrawlResult.BLOCKED
+                            if reason in {"http_403", "waf_challenge"}
+                            else CrawlResult.ERROR
+                        ),
+                        last_error=(
+                            None
+                            if reason in {"http_403", "waf_challenge"}
+                            else render_failure_message or reason
+                        ),
+                        http_status=http_status,
+                        blocked_reason=(
+                            reason
+                            if reason in {"http_403", "waf_challenge"}
+                            else None
+                        ),
+                        content_hash_updates=robots_hash_updates,
+                        quality_flag_add=set(playbook_flags),
+                    ),
+                    None,
+                )
+            challenge = _challenge_reason(rendered.html, {}, rendered.status)
+            if challenge == "captcha":
+                return (
+                    _record_failure(
+                        venue,
+                        as_of=as_of,
+                        result=CrawlResult.BLOCKED,
+                        last_error=None,
+                        http_status=rendered.status,
+                        blocked_reason="captcha",
+                        content_hash_updates=robots_hash_updates,
+                        quality_flag_add=set(playbook_flags),
+                    ),
+                    None,
+                )
+            if (
+                challenge == "waf_challenge"
+                or rendered.status in {403, 503}
+            ):
+                final_reason = (
+                    "waf_challenge"
+                    if challenge == "waf_challenge"
+                    or reason == "waf_challenge"
+                    or rendered.status == 503
+                    else "http_403"
+                )
+                return (
+                    _record_failure(
+                        venue,
+                        as_of=as_of,
+                        result=CrawlResult.BLOCKED,
+                        last_error=None,
+                        http_status=rendered.status,
+                        blocked_reason=final_reason,
+                        content_hash_updates=robots_hash_updates,
+                        quality_flag_add=set(playbook_flags),
+                    ),
+                    None,
+                )
+            if rendered.status == 401:
+                return (
+                    _record_failure(
+                        venue,
+                        as_of=as_of,
+                        result=CrawlResult.BLOCKED,
+                        last_error=None,
+                        http_status=rendered.status,
+                        blocked_reason="http_401",
+                        content_hash_updates=robots_hash_updates,
+                        quality_flag_add=set(playbook_flags),
+                    ),
+                    None,
+                )
+            if not 200 <= rendered.status < 300 or _looks_malformed_html(
+                rendered.html
+            ):
+                return (
+                    _record_failure(
+                        venue,
+                        as_of=as_of,
+                        result=CrawlResult.ERROR,
+                        last_error=render_failure_message
+                        or f"malformed_html: HTTP {rendered.status}",
+                        http_status=rendered.status,
+                        content_hash_updates=robots_hash_updates,
+                        quality_flag_add=set(playbook_flags),
+                    ),
+                    None,
+                )
+            home_response = PageResponse(
+                status=rendered.status,
+                headers={"content-type": "text/html; charset=utf-8"},
+                body=rendered.html,
+            )
+            return None, home_response
+
+        # Resolve definitely browser-rendered homepages from TLS fallback.
+        if playbook_flags and "tls_error" in playbook_flags:
+            homepage_source_kind = "browser"
+
+        while True:
+            status = home_response.status
+            challenge = _challenge_reason(
+                home_response.body, home_response.headers, status
+            )
+            if challenge == "captcha":
+                return _record_failure(
+                    venue,
+                    as_of=as_of,
+                    result=CrawlResult.BLOCKED,
+                    last_error=None,
+                    http_status=status,
+                    blocked_reason="captcha",
+                    content_hash_updates=robots_hash_updates,
+                    quality_flag_add=set(playbook_flags),
+                )
+            if status == 401:
+                return _record_failure(
+                    venue,
+                    as_of=as_of,
+                    result=CrawlResult.BLOCKED,
+                    last_error=None,
+                    http_status=status,
+                    blocked_reason="http_401",
+                    content_hash_updates=robots_hash_updates,
+                    quality_flag_add=set(playbook_flags),
+                )
+            if status == 429:
+                retry_seconds, retry_date = _parse_retry_after(
+                    home_response.headers.get("retry-after"), as_of=as_of
+                )
+                limiter.raise_delay(retry_seconds)
+                previous_failed = venue.crawl_result in {
+                    CrawlResult.BLOCKED,
+                    CrawlResult.ERROR,
+                }
+                next_attempt = venue.attempts + 1 if previous_failed else 1
+                transient = (
+                    not positive_before
+                    and next_attempt < config.rate_limit_persist_attempts
+                )
+                failure = _record_failure(
+                    venue,
+                    as_of=as_of,
+                    result=CrawlResult.ERROR,
+                    last_error="http_429",
+                    http_status=status,
+                    blocked_reason="rate_limited",
+                    content_hash_updates=robots_hash_updates,
+                    evidence_status_override=(
+                        EvidenceStatus.UNKNOWN if transient else None
+                    ),
+                    retry_after_next=retry_date,
+                    quality_flag_add=set(playbook_flags),
+                )
+                return failure
+            if status == 403 or (
+                status == 503 and challenge == "waf_challenge"
+            ):
+                reason = (
+                    "waf_challenge"
+                    if challenge == "waf_challenge" or status == 503
+                    else "http_403"
+                )
+                failure, _ = render_home_fallback(
+                    reason=reason, http_status=status
+                )
+                if failure is not None:
+                    return failure
+                homepage_source_kind = "browser"
+                rendered_home = True
+                continue
+            if challenge == "waf_challenge":
+                failure, _ = render_home_fallback(
+                    reason="waf_challenge", http_status=status
+                )
+                if failure is not None:
+                    return failure
+                homepage_source_kind = "browser"
+                rendered_home = True
+                continue
+            if not 200 <= status < 300:
+                return _record_failure(
+                    venue,
+                    as_of=as_of,
+                    result=CrawlResult.ERROR,
+                    last_error=f"http_{status}",
+                    http_status=status,
+                    content_hash_updates=robots_hash_updates,
+                    quality_flag_add=set(playbook_flags),
+                )
+            if _is_soft_404(home_response.body):
+                return _record_failure(
+                    venue,
+                    as_of=as_of,
+                    result=CrawlResult.ERROR,
+                    last_error="soft_404",
+                    http_status=status,
+                    content_hash_updates=robots_hash_updates,
+                    quality_flag_add=set(playbook_flags),
+                )
+            if _looks_malformed_html(home_response.body):
+                if not render_attempted:
+                    failure, rendered_response = render_home_fallback(
+                        reason="malformed_html", http_status=status
+                    )
+                    if failure is not None:
+                        return failure
+                    assert rendered_response is not None
+                    homepage_source_kind = "browser"
+                    rendered_home = True
+                    continue
+                return _record_failure(
+                    venue,
+                    as_of=as_of,
+                    result=CrawlResult.ERROR,
+                    last_error="malformed_html",
+                    http_status=status,
+                    content_hash_updates=robots_hash_updates,
+                    quality_flag_add=set(playbook_flags),
+                )
+            break
+
+        run_budget.record_elapsed(visit_started)
+        last_tick = time.perf_counter()
 
         def note_render_candidate(
             item: _FrontierItem,
@@ -1610,18 +2500,40 @@ def _crawl_venue(
             )
             counter[0] += 1
 
-        visited: set[str] = {homepage}
+        visited: set[str] = {homepage, home_url}
         queued: dict[str, _FrontierItem] = {}
         pending_items: list[_FrontierItem] = []
         pending_urls: set[str] = set()
         remaining_items: list[_FrontierItem] = []
         partial_block = False
+        partial_block_reason: str | None = None
+        partial_block_http_status: int | None = None
         steak_night_found = False
         general_found = False
         stopped_by_cap = False
         hours_captured = False
         home_capped = False
         home_size = _response_size(home_response)
+
+        def mark_partial_block(
+            item: _FrontierItem,
+            *,
+            reason: str | None = None,
+            status: int | None = None,
+            force: bool = False,
+        ) -> None:
+            nonlocal partial_block, partial_block_reason, partial_block_http_status
+            if (
+                not force
+                and item.priority not in {"P0", "P1", "P2"}
+                and item.score < HIGH_PRIORITY_LINK_SCORE
+            ):
+                return
+            partial_block = True
+            if reason is not None:
+                partial_block_reason = reason
+            if status is not None:
+                partial_block_http_status = status
 
         if home_size > caps.html_bytes:
             add_cap("html_bytes")
@@ -1640,29 +2552,35 @@ def _crawl_venue(
             _record_page(
                 scratch_dir,
                 pages,
-                url=homepage,
+                url=home_url,
                 label="Home",
                 response=home_response,
+                source_kind=homepage_source_kind,
+                renderer_version=(
+                    config.renderer_version
+                    if homepage_source_kind == "browser"
+                    else None
+                ),
             )
             stats_html += 1
             run_budget.bytes_used += home_size
 
             home_specials = extract_specials_from_html(
                 home_response.body,
-                source_url=homepage,
+                source_url=home_url,
                 source_label="Home",
-                source_kind="static_html",
+                source_kind=homepage_source_kind,
                 verified_at=as_of,
             )
             home_general = False
             if home_specials:
                 steak_night_found = True
-            elif _page_has_steak_item(home_response.body, homepage, "", "Home"):
+            elif _page_has_steak_item(home_response.body, home_url, "", "Home"):
                 home_general = True
                 general_found = True
             note_render_candidate(
                 _frontier_item(
-                    homepage, "Home", PRIORITY_SCORES["P0"], kind="page"
+                    home_url, "Home", PRIORITY_SCORES["P0"], kind="page"
                 ),
                 label="Home",
                 html=home_response.body,
@@ -1672,7 +2590,7 @@ def _crawl_venue(
 
             # Resume from saved pending links first (SPEC ?6.1.2).
             for pending_link in venue.pending_links:
-                if pending_link.url == homepage:
+                if pending_link.url in {homepage, home_url}:
                     continue
                 kind = _normalise_kind(pending_link.kind, pending_link.url)
                 score = float(pending_link.score)
@@ -1745,7 +2663,7 @@ def _crawl_venue(
                 return None
 
             for link_url, link_anchor, link_score in _extract_links(
-                home_response.body, homepage, page_context="Home"
+                home_response.body, home_url, page_context="Home"
             ):
                 enqueue_discovered(link_url, link_anchor, link_score)
 
@@ -1826,11 +2744,7 @@ def _crawl_venue(
                         break
 
                     if not robots.allowed(item.url):
-                        if (
-                            item.priority in {"P0", "P1", "P2"}
-                            or item.score >= HIGH_PRIORITY_LINK_SCORE
-                        ):
-                            partial_block = True
+                        mark_partial_block(item, reason="robots")
                         continue
 
                     try:
@@ -1844,17 +2758,95 @@ def _crawl_venue(
                         )
                     except OfflineNetworkError:
                         raise
-                    except Exception:
+                    except Exception as fetch_exc:
+                        fetch_kind = _classify_network_exception(fetch_exc)
+                        if fetch_kind == "tls":
+                            playbook_flags.add("tls_error")
                         mark_link_failed(item, status=None)
+                        mark_partial_block(item)
+                        continue
+
+                    response_challenge = (
+                        _challenge_reason(
+                            response.body,
+                            response.headers,
+                            response.status,
+                        )
+                        if item.kind == "page"
+                        else None
+                    )
+                    if response_challenge is not None:
+                        mark_link_failed(item, status=response.status)
+                        mark_partial_block(
+                            item,
+                            reason=response_challenge,
+                            status=response.status,
+                        )
                         continue
 
                     if not 200 <= response.status < 300:
                         mark_link_failed(item, status=response.status)
+                        reason: str | None = None
+                        if response.status == 401:
+                            reason = "http_401"
+                        elif response.status == 403:
+                            reason = "http_403"
+                        elif response.status == 429:
+                            reason = "rate_limited"
+                            retry_seconds, _ = _parse_retry_after(
+                                response.headers.get("retry-after"),
+                                as_of=as_of,
+                            )
+                            limiter.raise_delay(retry_seconds)
+                        mark_partial_block(
+                            item, reason=reason, status=response.status
+                        )
                         continue
 
                     if item.kind == "page" and _is_soft_404(response.body):
                         mark_link_failed(item, status=404)
+                        mark_partial_block(item, status=404)
                         continue
+
+                    page_source_kind = "static_html"
+                    if item.kind == "page" and _looks_malformed_html(
+                        response.body
+                    ):
+                        rendered_malformed = None
+                        if not render_attempted:
+                            try:
+                                rendered_malformed = render_with_retry(item.url)
+                            except OfflineNetworkError:
+                                rendered_malformed = None
+                            except Exception:
+                                rendered_malformed = None
+                        if (
+                            rendered_malformed is not None
+                            and 200 <= rendered_malformed.status < 300
+                            and _challenge_reason(
+                                rendered_malformed.html,
+                                {},
+                                rendered_malformed.status,
+                            )
+                            is None
+                            and not _looks_malformed_html(
+                                rendered_malformed.html
+                            )
+                        ):
+                            response = PageResponse(
+                                status=rendered_malformed.status,
+                                headers={
+                                    "content-type": "text/html; charset=utf-8"
+                                },
+                                body=rendered_malformed.html,
+                            )
+                            page_source_kind = "browser"
+                        else:
+                            mark_link_failed(item, status=response.status)
+                            mark_partial_block(
+                                item, status=response.status
+                            )
+                            continue
 
                     size = _response_size(response)
                     size_cap_name: str | None = None
@@ -1906,12 +2898,18 @@ def _crawl_venue(
                             url=item.url,
                             label=label,
                             response=response,
+                            source_kind=page_source_kind,
+                            renderer_version=(
+                                config.renderer_version
+                                if page_source_kind == "browser"
+                                else None
+                            ),
                         )
                         page_specials = extract_specials_from_html(
                             response.body,
                             source_url=item.url,
                             source_label=label,
-                            source_kind="static_html",
+                            source_kind=page_source_kind,
                             verified_at=as_of,
                         )
                         page_general = False
@@ -1959,6 +2957,8 @@ def _crawl_venue(
                         asset_review_reasons.update(
                             asset_result.review_reasons
                         )
+                        if asset_result.review_reasons:
+                            mark_partial_block(item, status=response.status)
                         assets.append(
                             _asset_record(
                                 item,
@@ -2015,6 +3015,10 @@ def _crawl_venue(
                             asset_review_reasons.update(
                                 asset_result.review_reasons
                             )
+                            if asset_result.review_reasons:
+                                mark_partial_block(
+                                    item, status=response.status
+                                )
                             assets.append(
                                 _asset_record(
                                     item,
@@ -2066,8 +3070,7 @@ def _crawl_venue(
                 try:
                     if renderer is None:
                         raise SteakScoutError("No browser renderer configured")
-                    limiter.wait(candidate.url)
-                    rendered = renderer.render(candidate.url, as_of=as_of)
+                    rendered = render_with_retry(candidate.url)
                     if (
                         rendered.final_url
                         and domain_key(rendered.final_url)
@@ -2076,6 +3079,21 @@ def _crawl_venue(
                         raise SteakScoutError(
                             "Cross-domain render redirect rejected: "
                             f"{candidate.url} -> {rendered.final_url}"
+                        )
+                    if not 200 <= rendered.status < 300:
+                        raise SteakScoutError(
+                            f"Render returned HTTP {rendered.status}"
+                        )
+                    rendered_challenge = _challenge_reason(
+                        rendered.html, {}, rendered.status
+                    )
+                    if rendered_challenge is not None:
+                        raise SteakScoutError(
+                            f"Render returned {rendered_challenge}"
+                        )
+                    if _looks_malformed_html(rendered.html):
+                        raise SteakScoutError(
+                            "Render returned malformed HTML"
                         )
                 except OfflineNetworkError:
                     raise
@@ -2091,7 +3109,17 @@ def _crawl_venue(
                             as_of=as_of,
                             result=CrawlResult.ERROR,
                             last_error=render_failure,
+                            content_hash_updates=robots_hash_updates,
+                            quality_flag_add=set(playbook_flags),
                         )
+                    mark_partial_block(
+                        _frontier_item(
+                            candidate.url,
+                            candidate.anchor or candidate.label,
+                            candidate.score,
+                            kind=candidate.kind,
+                        )
+                    )
                 else:
                     rendered_html = rendered.html
                     if _is_soft_404(rendered_html):
@@ -2185,11 +3213,22 @@ def _crawl_venue(
             content_hashes[key] = f"sha256:{page['sha256']}"
         for asset in assets:
             content_hashes[asset["url"]] = f"sha256:{asset['sha256']}"
+        content_hashes.update(robots_hash_updates)
+        sitemap_hash = _sitemap_content_hash(
+            config,
+            transport,
+            robots,
+            homepage,
+            as_of=as_of,
+            limiter=limiter,
+        )
+        if sitemap_hash:
+            content_hashes["sitemap"] = sitemap_hash
 
         if home_capped:
             truncated = True
             pending_candidates = [
-                _frontier_item(homepage, "", PRIORITY_SCORES["P0"], kind="page")
+                _frontier_item(home_url, "", PRIORITY_SCORES["P0"], kind="page")
             ]
         else:
             pending_candidates = (
@@ -2208,6 +3247,9 @@ def _crawl_venue(
             quality_flags.append("crawl_truncated")
         if partial_block:
             quality_flags.append("partial_block")
+        for flag in sorted(playbook_flags):
+            if flag not in quality_flags:
+                quality_flags.append(flag)
 
         evidence_status = venue.evidence_status
         if evidence_status in {EvidenceStatus.BLOCKED, EvidenceStatus.ERROR}:
@@ -2244,6 +3286,20 @@ def _crawl_venue(
             pending_links = []
             crawl_result = CrawlResult.COMPLETE
 
+        last_verified_at = venue.last_verified_at
+        if (
+            last_verified_at is None
+            and venue.evidence_status
+            in {EvidenceStatus.STEAK_NIGHT, EvidenceStatus.STEAK_GENERAL}
+        ):
+            last_verified_at = _inferred_verified_at(venue)
+        if (
+            evidence_status
+            in {EvidenceStatus.STEAK_NIGHT, EvidenceStatus.STEAK_GENERAL}
+            and (steak_night_found or general_found)
+        ):
+            last_verified_at = as_of
+
         unique_menu_links = _unique_menu_labels(
             sorted(menu_links.values(), key=lambda link: not link.has_steak)
         )
@@ -2251,18 +3307,19 @@ def _crawl_venue(
             sorted(pdf_links.values(), key=lambda link: not link.has_steak)
         )
 
+        base_review_reasons = (
+            set(venue.review_reasons)
+            if resuming
+            else {
+                reason
+                for reason in venue.review_reasons
+                if reason not in {REVIEW_PDF_UNREADABLE, REVIEW_OCR_FAILED}
+            }
+        )
+        if not truncated:
+            base_review_reasons -= {"robots_blocked", "site_unreachable"}
         final_review_reasons = sorted(
-            asset_review_reasons
-            | (
-                set(venue.review_reasons)
-                if resuming
-                else {
-                    reason
-                    for reason in venue.review_reasons
-                    if reason
-                    not in {REVIEW_PDF_UNREADABLE, REVIEW_OCR_FAILED}
-                }
-            )
+            asset_review_reasons | base_review_reasons
         )
         review_summary = venue.review_summary
         if final_review_reasons and llm is not None:
@@ -2278,13 +3335,25 @@ def _crawl_venue(
         elif not final_review_reasons:
             review_summary = None
 
+        if partial_block:
+            final_blocked_reason = partial_block_reason
+            final_http_status = (
+                partial_block_http_status
+                if partial_block_http_status is not None
+                else home_response.status
+            )
+        else:
+            final_blocked_reason = None
+            final_http_status = home_response.status
+
         common_updates: dict = {
             "last_checked_at": as_of,
             "attempts": attempts,
             "evidence_status": evidence_status,
+            "last_verified_at": last_verified_at,
             "last_error": None,
-            "blocked_reason": None,
-            "http_status": home_response.status,
+            "blocked_reason": final_blocked_reason,
+            "http_status": final_http_status,
             "content_hashes": content_hashes,
             "crawl_stats": CrawlStats(
                 html=stats_html,
@@ -2333,9 +3402,20 @@ def _pending_from_candidates(candidates: list[_FrontierItem]) -> list[PendingLin
 
 def _defer_for_low_disk(venue: Venue, *, as_of: date) -> Venue:
     """Defer a Venue without spending a failed attempt (SPEC §6.1.1)."""
+    positive = venue.evidence_status in {
+        EvidenceStatus.STEAK_NIGHT,
+        EvidenceStatus.STEAK_GENERAL,
+    }
     return venue.model_copy(
         update={
-            "evidence_status": EvidenceStatus.ERROR,
+            "evidence_status": (
+                venue.evidence_status if positive else EvidenceStatus.ERROR
+            ),
+            "last_verified_at": (
+                venue.last_verified_at
+                if venue.last_verified_at is not None or not positive
+                else _inferred_verified_at(venue)
+            ),
             "crawl_result": CrawlResult.ERROR,
             "last_error": "scratch_free_space_low",
             "blocked_reason": None,
@@ -2344,6 +3424,72 @@ def _defer_for_low_disk(venue: Venue, *, as_of: date) -> Venue:
             "next_check_at": as_of,
         }
     )
+
+
+def _detect_parked_change_signal(
+    config: Config,
+    venue: Venue,
+    transport: Transport,
+    limiter: DomainDelay,
+    robots: RobotsPolicy,
+    *,
+    as_of: date,
+) -> bool:
+    """Check stored source signals for a parked Venue (SPEC §8.3)."""
+    if not venue.website or not venue.content_hashes:
+        return False
+    stored_robots = venue.content_hashes.get("robots")
+    try:
+        current_robots = robots.hash_for(venue.website)
+    except OfflineNetworkError:
+        current_robots = None
+    except Exception:
+        current_robots = None
+    if stored_robots and current_robots and current_robots != stored_robots:
+        return True
+
+    stored_sitemap = venue.content_hashes.get("sitemap")
+    if stored_sitemap:
+        current_sitemap = _sitemap_content_hash(
+            config,
+            transport,
+            robots,
+            venue.website,
+            as_of=as_of,
+            limiter=limiter,
+        )
+        if current_sitemap and current_sitemap != stored_sitemap:
+            return True
+
+    for key, stored_hash in venue.content_hashes.items():
+        if key in {"robots", "sitemap", "homepage"}:
+            continue
+        if not key.startswith(("http://", "https://")):
+            continue
+        if key == venue.website:
+            continue
+        try:
+            response = _fetch_page(
+                config,
+                transport,
+                key,
+                refresh=True,
+                as_of=as_of,
+                limiter=limiter,
+            )
+        except OfflineNetworkError:
+            continue
+        except Exception:
+            continue
+        if not 200 <= response.status < 300:
+            continue
+        if link_kind(key) in {"pdf", "image"}:
+            digest = hashlib.sha256(response.raw_bytes()).hexdigest()
+        else:
+            digest = hashlib.sha256(response.body.encode("utf-8")).hexdigest()
+        if f"sha256:{digest}" != stored_hash:
+            return True
+    return False
 
 
 def _read_plan_queue(config: Config) -> list[str]:
@@ -2388,16 +3534,28 @@ def crawl(
         raise SteakScoutError("--max-browser-minutes must be non-negative")
     venue_ids = _read_plan_queue(config)
     venues = read_venues(config)
-    targets = [
-        venues[venue_id]
-        for venue_id in venue_ids
-        if venue_id in venues
-        and venues[venue_id].publication_state
+    active_venues = {
+        venue_id: venue
+        for venue_id, venue in venues.items()
+        if venue.publication_state
         not in {PublicationState.CLOSED, PublicationState.EXCLUDED}
+    }
+    targets = [
+        active_venues[venue_id]
+        for venue_id in venue_ids
+        if venue_id in active_venues
     ]
     if max_venues is not None:
         targets = targets[:max_venues]
-    if not targets:
+    target_ids = {venue.id for venue in targets}
+    parked_candidates = [
+        venue
+        for venue in active_venues.values()
+        if venue.id not in target_ids
+        and venue.website is not None
+        and is_parked(venue, as_of)
+    ]
+    if not targets and not parked_candidates:
         update_run_record(
             config,
             as_of=as_of,
@@ -2411,6 +3569,43 @@ def crawl(
     transport = FixtureTransport(config) if offline else HttpTransport(config)
     limiter = DomainDelay(config.min_domain_delay_seconds)
     robots = RobotsPolicy(transport, config, limiter=limiter)
+    if parked_candidates:
+        woken: list[Venue] = []
+        for parked in parked_candidates:
+            try:
+                changed = _detect_parked_change_signal(
+                    config,
+                    parked,
+                    transport,
+                    limiter,
+                    robots,
+                    as_of=as_of,
+                )
+            except OfflineNetworkError:
+                changed = False
+            if changed:
+                woken_venue = wake_venue(parked, as_of)
+                venues[parked.id] = woken_venue
+                woken.append(woken_venue)
+        if woken and max_venues != 0:
+            targets = woken + targets
+            if max_venues is not None:
+                targets = targets[:max_venues]
+        elif woken:
+            # Persist the wake-up even if this run cannot crawl it.
+            write_venues(config, venues.values())
+    if not targets:
+        if isinstance(transport, HttpTransport):
+            transport.close()
+        update_run_record(
+            config,
+            as_of=as_of,
+            stage="crawl",
+            duration_ms=(time.perf_counter() - started_at) * 1000,
+            budget=budget,
+        )
+        return 0
+
     run_budget = _RunBudget(
         max_bytes=max_bytes,
         max_browser_minutes=max_browser_minutes,
