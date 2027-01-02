@@ -8,9 +8,23 @@ from typing import cast
 from .config import Config
 from .crawl import page_cache_path
 from .render import read_render_cache
-from .menu import extract_specials_from_html, special_identity_key
-from .models import CrawlResult, EvidenceStatus, SourceKind, Special, Venue
+from .menu import (
+    extract_specials_from_html,
+    extract_specials_from_text,
+    special_identity_key,
+)
+from .models import (
+    REVIEW_OCR_FAILED,
+    REVIEW_PDF_UNREADABLE,
+    CrawlResult,
+    EvidenceStatus,
+    SourceKind,
+    Special,
+    Venue,
+)
 from .state import read_venues, update_run_record, write_venues
+
+ASSET_FAILURE_REASONS = frozenset({REVIEW_PDF_UNREADABLE, REVIEW_OCR_FAILED})
 
 SOURCE_BASE_CONFIDENCE: dict[str, float] = {
     "pdf": 0.82,
@@ -20,13 +34,20 @@ SOURCE_BASE_CONFIDENCE: dict[str, float] = {
 }
 
 
-def _crawl_pages(config: Config, venue_id: str) -> list[tuple[dict, str]]:
+def _load_crawl_index(config: Config, venue_id: str) -> dict:
     index_path = config.crawl_cache_dir / f"{venue_id}.json"
     if not index_path.exists():
-        return []
+        return {}
     try:
-        index = json.loads(index_path.read_text(encoding="utf-8"))
+        data = json.loads(index_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _crawl_pages(config: Config, venue_id: str) -> list[tuple[dict, str]]:
+    index = _load_crawl_index(config, venue_id)
+    if not index:
         return []
     pages: list[tuple[dict, str]] = []
     for page in index.get("pages", []):
@@ -59,6 +80,22 @@ def _crawl_pages(config: Config, venue_id: str) -> list[tuple[dict, str]]:
     return pages
 
 
+def _crawl_asset_pages(
+    config: Config, venue_id: str
+) -> list[tuple[dict, dict]]:
+    index = _load_crawl_index(config, venue_id)
+    asset_pages: list[tuple[dict, dict]] = []
+    for asset in index.get("assets", []):
+        if not isinstance(asset, dict):
+            continue
+        if asset.get("kind") not in {"pdf", "image"}:
+            continue
+        for page in asset.get("pages", []):
+            if isinstance(page, dict) and str(page.get("text") or "").strip():
+                asset_pages.append((asset, page))
+    return asset_pages
+
+
 def extract(
     config: Config,
     *,
@@ -71,10 +108,22 @@ def extract(
     processed = 0
     for venue in venues.values():
         pages = _crawl_pages(config, venue.id)
-        if not pages:
+        asset_pages = _crawl_asset_pages(config, venue.id)
+        if not pages and not asset_pages:
             continue
         verified_at = venue.last_checked_at or as_of
         merged: dict[tuple, Special] = {}
+
+        def merge_specials(found: list[Special]) -> None:
+            for special in found:
+                key = special_identity_key(special)
+                existing = merged.get(key)
+                if existing is None or SOURCE_BASE_CONFIDENCE.get(
+                    special.source_kind, 0.30
+                ) > SOURCE_BASE_CONFIDENCE.get(existing.source_kind, 0.30):
+                    # Higher-confidence source keeps provenance (SPEC §7.1.2).
+                    merged[key] = special
+
         for page, body in pages:
             label = str(page.get("label") or "Specials")
             raw_source_kind = page.get("source_kind")
@@ -84,22 +133,39 @@ def extract(
                 in {"static_html", "browser", "pdf", "image_ocr"}
                 else "static_html"
             )
-            for special in extract_specials_from_html(
-                body,
-                source_url=page["url"],
-                source_label=label,
-                source_kind=source_kind,
-                verified_at=verified_at,
-            ):
-                key = special_identity_key(special)
-                existing = merged.get(key)
-                if existing is None or SOURCE_BASE_CONFIDENCE.get(
-                    special.source_kind, 0.30
-                ) > SOURCE_BASE_CONFIDENCE.get(existing.source_kind, 0.30):
-                    # Higher-confidence source keeps provenance (SPEC §7.1.2).
-                    merged[key] = special
+            merge_specials(
+                extract_specials_from_html(
+                    body,
+                    source_url=page["url"],
+                    source_label=label,
+                    source_kind=source_kind,
+                    verified_at=verified_at,
+                )
+            )
+
+        for asset, asset_page in asset_pages:
+            label = str(asset.get("label") or "Menu")
+            kind = str(asset.get("kind"))
+            source_kind = "pdf" if kind == "pdf" else "image_ocr"
+            page_number = (
+                int(asset_page["page_number"])
+                if kind == "pdf" and asset_page.get("page_number") is not None
+                else None
+            )
+            merge_specials(
+                extract_specials_from_text(
+                    str(asset_page.get("text") or ""),
+                    source_url=str(asset.get("url") or venue.website or ""),
+                    source_label=label,
+                    source_kind=source_kind,  # type: ignore[arg-type]
+                    verified_at=verified_at,
+                    page_number=page_number,
+                )
+            )
+
         specials: list[Special] = list(merged.values())
 
+        asset_failure = bool(set(venue.review_reasons) & ASSET_FAILURE_REASONS)
         updates: dict = {}
         if specials:
             updates["specials"] = specials
@@ -108,6 +174,15 @@ def extract(
                 SOURCE_BASE_CONFIDENCE.get(special.source_kind, 0.30)
                 for special in specials
             )
+        elif asset_failure and not (
+            venue.crawl_result == CrawlResult.FOUND
+            and venue.evidence_status == EvidenceStatus.STEAK_GENERAL
+        ):
+            # Unreadable PDF / OCR failure never becomes no_steak (issue #10),
+            # even when the Venue carried positive evidence on an earlier run.
+            updates["specials"] = []
+            updates["evidence_status"] = EvidenceStatus.UNKNOWN
+            updates["offer_confidence"] = None
         elif venue.crawl_result == CrawlResult.COMPLETE:
             updates["specials"] = []
             updates["evidence_status"] = EvidenceStatus.NO_STEAK

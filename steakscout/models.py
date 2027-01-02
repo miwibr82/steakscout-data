@@ -10,6 +10,22 @@ Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 WEEKDAY_ORDER: tuple[Weekday, ...] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 SourceKind = Literal["pdf", "browser", "static_html", "image_ocr"]
+ReviewReason = Literal[
+    "first_trial",
+    "low_confidence_offer",
+    "conflicting_evidence",
+    "robots_blocked",
+    "ocr_failed",
+    "pdf_unreadable",
+    "multi_location_ambiguous",
+    "possible_misgeocode",
+    "crawl_truncated",
+    "stale_evidence",
+    "new_domain",
+    "manual_check_requested",
+]
+REVIEW_PDF_UNREADABLE: ReviewReason = "pdf_unreadable"
+REVIEW_OCR_FAILED: ReviewReason = "ocr_failed"
 Session = Literal["lunch", "dinner", "all_day"]
 SteakCut = Literal[
     "scotch_fillet",
@@ -209,6 +225,7 @@ class Venue(BaseModel):
     offer_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     venue_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     quality_flags: list[str] = Field(default_factory=list)
+    review_reasons: list[ReviewReason] = Field(default_factory=list)
     content_hashes: dict[str, str] = Field(default_factory=dict)
     crawl_result: CrawlResult | None = None
     caps_hit: list[str] = Field(default_factory=list)
